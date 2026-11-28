@@ -1,219 +1,207 @@
 #include <droplet/fiber/fiber.h>
-#include <droplet/types.h>
 #include <droplet/scheduler/scheduler.h>
 #include <droplet/utils/thread_utils.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 
 namespace {
 
+using namespace std::chrono_literals;
 using droplet::Fiber;
 using droplet::GetThreadId;
 using droplet::Scheduler;
+using droplet::SchedulerSwitcher;
 
-// ---------------------------------------------------------------------------
-// 基本任务调度
-// ---------------------------------------------------------------------------
+constexpr auto kTaskTimeout = 5s;
+std::atomic<int> g_function_counter{0};
 
-TEST(TestScheduler, function_tasks_drained_by_stop) {
-  // use_caller=false：start 立即返回，stop 负责排空队列后结束。
-  Scheduler sc(3, false, "s-basic");
-  std::atomic<int> count{0};
-  for (int i = 0; i < 100; ++i) {
-    sc.schedule([&count] { ++count; });
+void FunctionTask() {
+  g_function_counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+TEST(TestScheduler, ExecutesCallbacksAndReschedulesReadyFiber) {
+  g_function_counter.store(0, std::memory_order_relaxed);
+  std::atomic<int> callback_count{0};
+  std::atomic<int> fiber_steps{0};
+  std::promise<void> fiber_done;
+  auto fiber_done_future = fiber_done.get_future();
+
+  // 调度器最后构造，确保退出用例时先回收 worker，再销毁任务引用的数据。
+  Scheduler scheduler(3, false, "s-basic");
+  scheduler.start();
+  scheduler.addTask(&FunctionTask);
+
+  for (int index = 0; index < 64; ++index) {
+    scheduler.addTask([&] {
+      EXPECT_EQ(Scheduler::GetThis(), &scheduler);
+      callback_count.fetch_add(1, std::memory_order_relaxed);
+    });
   }
-  sc.start();
-  sc.stop();
-  EXPECT_EQ(count.load(), 100);
-}
 
-TEST(TestScheduler, use_caller_blocks_until_stop) {
-  // use_caller=true：start 在调用线程上进入调度循环并阻塞到 stop；
-  // 队列在 start 前投递，stop 后全部执行完毕。
-  std::atomic<int> count{0};
-  std::atomic<bool> first_task_ran{false};
-  Scheduler sc(2, true, "s-caller");
-
-  for (int i = 0; i < 50; ++i) {
-    sc.schedule([&count] { ++count; });
-  }
-  sc.schedule([&first_task_ran] { first_task_ran = true; });
-
-  std::thread stopper([&sc, &first_task_ran] {
-    while (!first_task_ran.load()) {
-      std::this_thread::yield();  // 等调度循环真正跑起来
-    }
-    sc.stop();
-  });
-  sc.start();  // 阻塞，stop 后才返回
-  stopper.join();
-
-  EXPECT_EQ(count.load(), 50);
-}
-
-TEST(TestScheduler, get_this_inside_task) {
-  Scheduler sc(2, false, "s-getthis");
-  sc.start();
-  std::atomic<bool> ok{false};
-  sc.schedule([&sc, &ok] { ok = (Scheduler::GetThis() == &sc); });
-  sc.stop();
-  EXPECT_TRUE(ok.load());
-  EXPECT_EQ(sc.getName(), "s-getthis");
-}
-
-// ---------------------------------------------------------------------------
-// Fiber 任务与状态机联动
-// ---------------------------------------------------------------------------
-
-TEST(TestScheduler, yield_to_ready_auto_requeue) {
-  // yield_to_ready 的协程会被调度器自动重新入队，直到自然结束。
-  Scheduler sc(2, false, "s-ready");
-  std::atomic<int> runs{0};
-  auto f = Fiber::Create([&runs] {
-    for (int i = 0; i < 3; ++i) {
-      ++runs;
-      if (i < 2) {
-        Fiber::yield_to_ready();
+  // callback 首次执行时包装成 Fiber；READY 后以同一个 Fiber 重新入队。
+  scheduler.addTask([&] {
+    for (int step = 0; step < 3; ++step) {
+      fiber_steps.fetch_add(1, std::memory_order_relaxed);
+      if (step != 2) {
+        Fiber::YieldToReady();
       }
     }
+    fiber_done.set_value();
   });
-  sc.start();
-  sc.schedule(f);
-  sc.stop();
-  EXPECT_EQ(runs.load(), 3);
-  EXPECT_EQ(f->getState(), Fiber::State::TERM);
+
+  ASSERT_EQ(fiber_done_future.wait_for(kTaskTimeout), std::future_status::ready)
+      << "READY fiber was not rescheduled";
+  scheduler.stop();
+  EXPECT_EQ(callback_count.load(std::memory_order_relaxed), 64);
+  EXPECT_EQ(fiber_steps.load(std::memory_order_relaxed), 3);
+  EXPECT_EQ(g_function_counter.load(std::memory_order_relaxed), 1);
 }
 
-TEST(TestScheduler, yield_to_hold_dropped_until_manual_resume) {
-  // yield_to_hold 的协程调度器不再自动调度：状态保持 HOLD，
-  // 由外部持有者 resume。
-  Scheduler sc(1, false, "s-hold");
-  std::atomic<int> runs{0};
-  auto f = Fiber::Create([&runs] {
-    ++runs;
-    Fiber::yield_to_hold();
-    ++runs;
+TEST(TestScheduler, ExplicitlyScheduledWaitingFiberResumes) {
+  std::promise<Fiber::ptr> suspended;
+  auto suspended_future = suspended.get_future();
+  std::promise<void> resumed;
+  auto resumed_future = resumed.get_future();
+  Scheduler scheduler(2, false, "s-waiting");
+  scheduler.start();
+
+  scheduler.addTask([&] {
+    suspended.set_value(Fiber::GetThis());
+    Fiber::YieldToHold(Fiber::WaitReason::External);
+    resumed.set_value();
   });
-  sc.start();
-  sc.schedule(f);
-  sc.stop();
-  EXPECT_EQ(runs.load(), 1);
-  EXPECT_EQ(f->getState(), Fiber::State::HOLD);
+  ASSERT_EQ(suspended_future.wait_for(kTaskTimeout), std::future_status::ready)
+      << "fiber did not publish its waiting handle";
+  Fiber::ptr fiber = suspended_future.get();
+  ASSERT_NE(fiber, nullptr);
 
-  f->resume();  // 外部恢复，从 yield 点继续
-  EXPECT_EQ(runs.load(), 2);
-  EXPECT_EQ(f->getState(), Fiber::State::TERM);
+  // 发布句柄发生在 yield 前，因此需要等待状态确实变成 WAITING。
+  const auto deadline = std::chrono::steady_clock::now() + kTaskTimeout;
+  while (fiber->getState() != Fiber::State::WAITING &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(100us);
+  }
+  ASSERT_EQ(fiber->getState(), Fiber::State::WAITING);
+  EXPECT_EQ(fiber->getWaitReason(), Fiber::WaitReason::External);
+  EXPECT_EQ(resumed_future.wait_for(0s), std::future_status::timeout);
+
+  // fetchTask() 会唤醒被显式重新投递的 WAITING 协程。
+  scheduler.addTask(fiber);
+  ASSERT_EQ(resumed_future.wait_for(kTaskTimeout), std::future_status::ready)
+      << "explicitly scheduled WAITING fiber did not resume";
+  scheduler.stop();
+  EXPECT_EQ(fiber->getState(), Fiber::State::TERM);
+  EXPECT_EQ(fiber->getWaitReason(), Fiber::WaitReason::None);
 }
 
-TEST(TestScheduler, nested_schedule_from_fiber) {
-  // 协程运行中再向调度器投递新任务，stop 前应全部执行完。
-  Scheduler sc(2, false, "s-nested");
-  std::atomic<int> count{0};
-  sc.start();
-  sc.schedule([&sc, &count] {
-    ++count;
-    sc.schedule([&sc, &count] {
-      ++count;
-      sc.schedule([&count] { ++count; });
-    });
-  });
-  sc.stop();
-  EXPECT_EQ(count.load(), 3);
+// 线程亲和性和重启
+TEST(TestScheduler, HonorsThreadAffinityAndCanRestart) {
+  std::promise<Scheduler::ThreadId> selected_thread;
+  auto selected_thread_future = selected_thread.get_future();
+  constexpr int kTaskCount = 32;
+  std::atomic<int> completed{0};
+  std::promise<void> all_done;
+  auto all_done_future = all_done.get_future();
+  std::promise<void> restarted;
+  auto restarted_future = restarted.get_future();
+  Scheduler scheduler(2, false, "s-affinity");
+  scheduler.start();
+
+  scheduler.addTask([&] { selected_thread.set_value(GetThreadId()); });
+  ASSERT_EQ(selected_thread_future.wait_for(kTaskTimeout),
+            std::future_status::ready)
+      << "could not discover a scheduler worker thread";
+  const Scheduler::ThreadId thread_id = selected_thread_future.get();
+  EXPECT_NE(thread_id, Scheduler::ANYTHREAD);
+
+  for (int index = 0; index < kTaskCount; ++index) {
+    scheduler.addTask(
+        [&, thread_id] {
+          EXPECT_EQ(GetThreadId(), thread_id);
+          if (completed.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+              kTaskCount) {
+            all_done.set_value();
+          }
+        },
+        thread_id);
+  }
+  ASSERT_EQ(all_done_future.wait_for(kTaskTimeout), std::future_status::ready)
+      << "thread-affine tasks timed out";
+  scheduler.stop();
+  EXPECT_EQ(completed.load(std::memory_order_relaxed), kTaskCount);
+
+  // stop 后重新创建 worker，验证同一个 Scheduler 可以再次启动。
+  scheduler.start();
+  scheduler.addTask([&] { restarted.set_value(); });
+  ASSERT_EQ(restarted_future.wait_for(kTaskTimeout), std::future_status::ready)
+      << "restarted scheduler did not execute tasks";
+  scheduler.stop();
 }
 
-// ---------------------------------------------------------------------------
-// 线程绑定
-// ---------------------------------------------------------------------------
+TEST(TestScheduler, SchedulerSwitcherMigratesAndReturnsToSource) {
+  std::promise<void> finished;
+  auto finished_future = finished.get_future();
+  std::atomic<Scheduler::ThreadId> first_thread{Scheduler::ANYTHREAD};
+  std::atomic<Scheduler::ThreadId> second_thread{Scheduler::ANYTHREAD};
+  std::atomic<Scheduler::ThreadId> returned_thread{Scheduler::ANYTHREAD};
+  Scheduler first(1, false, "s-first");
+  Scheduler second(1, false, "s-second");
+  first.start();
+  second.start();
 
-TEST(TestScheduler, pinned_thread_execution) {
-  Scheduler sc(3, false, "s-pin");
-  sc.start();  // start 返回时全部线程 id 已注册
-
-  const auto& ids = sc.getThreadIds();
-  ASSERT_EQ(ids.size(), 3u);
-
-  std::atomic<u64> ran_on{0};
-  sc.schedule([&ran_on] { ran_on = GetThreadId(); },
-              static_cast<i64>(ids[0]));
-  sc.stop();
-  EXPECT_EQ(ran_on.load(), ids[0]);
-}
-
-TEST(TestScheduler, caller_thread_is_registered) {
-  // use_caller 时调用线程在 thread_ids 表里，可被 pin。
-  const auto caller_tid = GetThreadId();
-  Scheduler sc(2, true, "s-caller-pin");
-  std::atomic<u64> ran_on{0};
-  std::atomic<bool> first_ran{false};
-  sc.schedule([&first_ran] { first_ran = true; });
-  sc.schedule([&ran_on] { ran_on = GetThreadId(); },
-              static_cast<i64>(caller_tid));
-
-  std::thread stopper([&sc, &first_ran] {
-    while (!first_ran.load()) {
-      std::this_thread::yield();
+  first.addTask([&] {
+    EXPECT_EQ(Scheduler::GetThis(), &first);
+    first_thread.store(GetThreadId(), std::memory_order_relaxed);
+    {
+      // 构造时迁移到 second，析构时自动投递回 first。
+      SchedulerSwitcher switcher(&second);
+      EXPECT_EQ(Scheduler::GetThis(), &second);
+      second_thread.store(GetThreadId(), std::memory_order_relaxed);
     }
-    sc.stop();
+    EXPECT_EQ(Scheduler::GetThis(), &first);
+    returned_thread.store(GetThreadId(), std::memory_order_relaxed);
+    finished.set_value();
   });
-  sc.start();
-  stopper.join();
-  EXPECT_EQ(ran_on.load(), caller_tid);
+
+  ASSERT_EQ(finished_future.wait_for(kTaskTimeout), std::future_status::ready)
+      << "SchedulerSwitcher migration timed out";
+  first.stop();
+  second.stop();
+  EXPECT_NE(first_thread.load(std::memory_order_relaxed),
+            second_thread.load(std::memory_order_relaxed));
+  EXPECT_EQ(first_thread.load(std::memory_order_relaxed),
+            returned_thread.load(std::memory_order_relaxed));
 }
 
-// ---------------------------------------------------------------------------
-// 批量与压力
-// ---------------------------------------------------------------------------
+TEST(TestScheduler, CallerDrainsBatchDespiteCallbackException) {
+  std::atomic<int> executions{0};
+  std::vector<std::function<void()>> callbacks;
+  callbacks.emplace_back([&] {
+    executions.fetch_add(1, std::memory_order_relaxed);
+  });
+  callbacks.emplace_back([] {
+    throw std::runtime_error("expected scheduler test failure");
+  });
+  callbacks.emplace_back([&] {
+    executions.fetch_add(1, std::memory_order_relaxed);
+  });
 
-TEST(TestScheduler, batch_schedule) {
-  Scheduler sc(2, false, "s-batch");
-  std::atomic<int> count{0};
-  std::vector<std::function<void()>> tasks;
-  for (int i = 0; i < 20; ++i) {
-    tasks.emplace_back([&count] { ++count; });
-  }
-  sc.start();
-  sc.schedule(tasks.begin(), tasks.end());
-  sc.stop();
-  EXPECT_EQ(count.load(), 20);
-}
-
-TEST(TestScheduler, many_tasks_stress) {
-  Scheduler sc(4, false, "s-stress");
-  std::atomic<int> count{0};
-  for (int i = 0; i < 1000; ++i) {
-    sc.schedule([&count] { ++count; });
-  }
-  sc.start();
-  sc.stop();
-  EXPECT_EQ(count.load(), 1000);
-}
-
-TEST(TestScheduler, fiber_exception_does_not_kill_thread) {
-  // 协程里抛异常转 EXCEPT，调度线程继续工作。
-  Scheduler sc(2, false, "s-exception");
-  std::atomic<int> count{0};
-  auto bad = Fiber::Create([] { throw std::runtime_error("boom"); });
-  auto good = Fiber::Create([&count] { ++count; });
-  sc.start();
-  sc.schedule(bad);
-  sc.schedule(good);
-  sc.stop();
-  EXPECT_EQ(bad->getState(), Fiber::State::EXCEPT);
-  EXPECT_EQ(good->getState(), Fiber::State::TERM);
-  EXPECT_EQ(count.load(), 1);
-}
-
-TEST(TestScheduler, stop_is_idempotent) {
-  Scheduler sc(1, false, "s-idempotent");
-  sc.start();
-  sc.stop();
-  sc.stop();  // 第二次调用直接返回
-  EXPECT_EQ(Scheduler::GetThis(), nullptr);
+  // 只有 caller、没有 worker；stop() 恢复 rootFiber_ 排空批量任务。
+  Scheduler scheduler(1, true, "s-caller");
+  EXPECT_EQ(Scheduler::GetThis(), &scheduler);
+  ASSERT_NE(Scheduler::GetMainFiber(), nullptr);
+  scheduler.start();
+  scheduler.addTask(callbacks.begin(), callbacks.end());
+  EXPECT_EQ(executions.load(std::memory_order_relaxed), 0);
+  scheduler.stop();
+  EXPECT_EQ(executions.load(std::memory_order_relaxed), 2);
 }
 
 }  // namespace

@@ -25,7 +25,7 @@ int IOManager::addEvent(int fd, EventMask event, std::function<void()> cb) {
   if (cb) {
     handler.cb = std::move(cb);
   } else {
-    Fiber::Ptr current = Fiber::GetThis();
+    Fiber::ptr current = Fiber::GetThis();
     if (!current || current->getStackSize() == 0) {
       errno = EPERM;
       return -1;

@@ -1,6 +1,6 @@
 # 自动收集主库的实现和头文件；CONFIGURE_DEPENDS 使文件列表变化时触发重新配置。
-# .S 是协程模块 fcontext 的上下文切换汇编（仅限 x86_64 SysV ELF 变体）。
-file(GLOB_RECURSE DROPLET_SOURCES CONFIGURE_DEPENDS *.cpp *.cc *.c *.S)
+# 上下文切换汇编由 Boost::context 目标构建，主库只收集 C/C++ 源码。
+file(GLOB_RECURSE DROPLET_SOURCES CONFIGURE_DEPENDS *.cpp *.cc *.c)
 file(GLOB_RECURSE DROPLET_HEADERS CONFIGURE_DEPENDS *.h *.hpp)
 
 # 将全部源码构建为静态库，并让头文件在 IDE 的目标视图中可见。
@@ -25,6 +25,7 @@ target_include_directories(droplet
 # PUBLIC 使 droplet 本身及其使用者都继承公共编译选项和线程依赖。
 target_link_libraries(droplet PUBLIC droplet_options Threads::Threads
     yaml-cpp::yaml-cpp ${CMAKE_DL_LIBS})
+target_link_libraries(droplet PRIVATE Boost::context)
 
 if(WIN32)
     target_link_libraries(droplet PRIVATE dbghelp)

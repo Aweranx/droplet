@@ -119,7 +119,7 @@ class FileAppenderImpl final : public Appender::Impl {
   void syncUnlocked() noexcept override {
     flushUnlocked();
 #if defined(_WIN32)
-    ::_commit(::_fileno(m_file));
+    ::_commit(::_fileno(file_));
 #else
     ::fdatasync(::fileno(file_));
 #endif

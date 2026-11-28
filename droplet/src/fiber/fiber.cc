@@ -1,216 +1,359 @@
 #include "droplet/fiber/fiber.h"
-#include <droplet/types.h>
-
-#include "fcontext/fcontext.hpp"
 
 #include <droplet/config/config.h>
-#include <droplet/macros.h>
 #include <droplet/logger/log.h>
+#include <droplet/macros.h>
 
+#include <algorithm>
 #include <atomic>
-#include <cstdlib>
+#include <boost/context/detail/exception.hpp>
+#include <boost/context/fiber.hpp>
+#include <boost/context/fixedsize_stack.hpp>
+#include <boost/context/preallocated.hpp>
+#include <boost/context/protected_fixedsize_stack.hpp>
+#include <boost/context/stack_traits.hpp>
 #include <exception>
-#include <new>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace droplet {
 
 namespace {
 
-std::atomic<u64> s_fiber_id{0};
-std::atomic<u64> s_fiber_count{0};
+// 创建fiber的id计数
+std::atomic<u64> g_nextFiberId{0};
+std::atomic<u64> g_fiberCount{0};
 
-// 线程的"当前协程"：t_cur 提供无开销访问；t_cur_holder 维持其存活，
-// 保证协程执行期间哪怕外部引用全部消失，栈和对象也不会被回收。
-thread_local Fiber* t_cur = nullptr;
-thread_local Fiber::Ptr t_cur_holder = nullptr;
+thread_local Fiber* g_currentFiber = nullptr;
+// 切换协程用，自动恢复caller
+class CurrentFiberGuard final {
+ public:
+  explicit CurrentFiberGuard(Fiber* current) noexcept
+      : previous_(g_currentFiber) {
+    g_currentFiber = current;
+  }
 
-// 栈对齐：SysV ABI 要求 16 字节，取 64 覆盖更多平台的栈对齐要求。
-constexpr u32 kStackAlign = 64;
+  ~CurrentFiberGuard() noexcept { g_currentFiber = previous_; }
 
-// 协程栈大小配置项：与 sylar 相同的键名，可在 YAML 里通过
-// fiber.stack_size 热更新，之后新建的协程即使用新栈大小。
-auto g_fiber_stack_size =
-    Config::Lookup<u32>("fiber.stack_size", Fiber::kDefaultStackSize,
-                             "fiber stack size");
+  CurrentFiberGuard(const CurrentFiberGuard&) = delete;
+  CurrentFiberGuard& operator=(const CurrentFiberGuard&) = delete;
 
+ private:
+  Fiber* previous_;
+};
+
+void ValidateStackSize(std::size_t stack_size) {
+  const std::size_t minimum = boost::context::stack_traits::minimum_size();
+  if (stack_size < minimum) {
+    throw std::invalid_argument(
+        "fiber stack size is smaller than Boost.Context minimum");
+  }
+
+  if (!boost::context::stack_traits::is_unbounded() &&
+      stack_size > boost::context::stack_traits::maximum_size()) {
+    throw std::invalid_argument(
+        "fiber stack size exceeds Boost.Context maximum");
+  }
+}
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// 构造 / 析构
-// ---------------------------------------------------------------------------
+struct Fiber::Impl {
+  Impl(u64 fiber_id, Options fiber_options)
+      : id(fiber_id), options(fiber_options) {}
 
-Fiber::Fiber() {
-  // 主协程代表线程自身的调用栈：无需分配栈、无需布置上下文，
-  // 永远处于 EXEC；随 thread_local 在线程退出时销毁。
-  state_ = State::EXEC;
-  ++s_fiber_count;
-  DROPLET_LOG_DEBUG(GetRootLogger()) << "Fiber 主协程创建";
+  u64 id;
+  Options options;
+  Callback callback;
+  std::atomic<State> state{State::INIT};
+  std::atomic<State> suspendState{State::INIT};
+  std::atomic<WaitReason> waitReason{WaitReason::None};
+  std::atomic<bool> parked{true};
+  mutable std::mutex exceptionMutex;
+  std::exception_ptr exception;
+  boost::context::fiber caller;
+  boost::context::fiber context;
+};
+
+Fiber::Fiber(Callback callback) : Fiber(std::move(callback), Options{}) {}
+
+Fiber::Fiber(Callback callback, Options options)
+    : impl_(std::make_unique<Impl>(
+          g_nextFiberId.fetch_add(1, std::memory_order_relaxed) + 1, options)) {
+  ValidateStackSize(options.stackSize);
+  initializeContext(std::move(callback));
+  g_fiberCount.fetch_add(1, std::memory_order_relaxed);
 }
 
-Fiber::Fiber(std::function<void()> cb, u32 stack_size)
-    : id_(++s_fiber_id), cb_(std::move(cb)) {
-  ++s_fiber_count;
-
-  u32 size = stack_size ? stack_size
-                             : (g_fiber_stack_size ? g_fiber_stack_size->getValue()
-                                                   : kDefaultStackSize);
-  if (size < kMinStackSize) {
-    size = kMinStackSize;
+Fiber::~Fiber() noexcept {
+  if (g_currentFiber == this) {
+    std::terminate();
   }
-  // aligned_alloc 要求 size 是对齐值的整数倍，这里向上取整。
-  stack_size_ = (size + kStackAlign - 1) & ~(kStackAlign - 1);
-  stack_ = std::aligned_alloc(kStackAlign, stack_size_);
-  if (!stack_) {
-    throw std::bad_alloc();
+  g_fiberCount.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void Fiber::initializeContext(Callback callback) {
+  if (!callback) {
+    throw std::invalid_argument("fiber callback must not be empty");
   }
 
-  // make_fcontext 接收栈的最高地址，内部自行做 16 字节对齐并布置
-  // 寄存器保存区 + trampoline；首次 jump 时进入 Fiber::entry。
-  ctx_ = detail::make_fcontext(static_cast<char*>(stack_) + stack_size_,
-                               stack_size_, &Fiber::entry);
-  state_ = State::INIT;
-  DROPLET_LOG_DEBUG(GetRootLogger())
-      << "Fiber 创建 id=" << id_ << " stack=" << stack_size_;
-}
+  // caller代表调用当前协程的协程，在当前协程执行结束后返回到caller
+  auto entry = [this](boost::context::fiber&& caller) -> boost::context::fiber {
+    impl_->caller = std::move(caller);
+    run();
+    return std::move(impl_->caller);
+  };
 
-Fiber::~Fiber() {
-  --s_fiber_count;
-  if (stack_) {
-    // 只有已经离开协程栈才允许析构；HOLD/READY 析构会让潜在的
-    // resume 变成悬垂访问（调度器接入后这类错误必须暴露）。
-    DROPLET_ASSERT(state_ == State::TERM || state_ == State::EXCEPT ||
-                   state_ == State::INIT);
-    std::free(stack_);
-  } else if (t_cur == this) {
-    // 主协程：随 thread_local 在线程退出时销毁，这里只清理指针。
-    t_cur = nullptr;
+  boost::context::fiber new_context;
+  // FOCUSPOINT: VMA的概念，协程数过多时带guardPage的影响
+  if (impl_->options.guardPage) {
+    new_context = boost::context::fiber(
+        std::allocator_arg,
+        boost::context::protected_fixedsize_stack(impl_->options.stackSize),
+        std::move(entry));
+  } else {
+    new_context = boost::context::fiber(
+        std::allocator_arg,
+        boost::context::fixedsize_stack(impl_->options.stackSize),
+        std::move(entry));
   }
-}
 
-// ---------------------------------------------------------------------------
-// 创建 / 重置
-// ---------------------------------------------------------------------------
-
-Fiber::Ptr Fiber::Create(std::function<void()> cb, u32 stack_size) {
-  // 强制经由 shared_ptr 持有：resume/entry 依赖 shared_from_this。
-  return Ptr(new Fiber(std::move(cb), stack_size));
-}
-
-void Fiber::reset(std::function<void()> cb) {
-  DROPLET_ASSERT(stack_);
-  DROPLET_ASSERT(state_ == State::INIT || state_ == State::TERM ||
-                 state_ == State::EXCEPT);
-  cb_ = std::move(cb);
-  exception_ = nullptr;
-  // fcontext 的上下文只是栈顶的一份寄存器布局：重新 make_fcontext
-  // 覆盖入口即可整体复用旧栈，代价远小于重新分配。
-  ctx_ = detail::make_fcontext(static_cast<char*>(stack_) + stack_size_,
-                               stack_size_, &Fiber::entry);
-  state_ = State::INIT;
-}
-
-// ---------------------------------------------------------------------------
-// 切换
-// ---------------------------------------------------------------------------
-
-void Fiber::resume() {
-  // 先登记恢复者：GetThis() 同时确保线程主协程已创建。
-  Ptr prev = GetThis();
-  DROPLET_ASSERT(prev.get() != this && "不能 resume 当前正在执行的协程");
-  DROPLET_ASSERT(state_ != State::EXEC && "协程正在执行中");
-  DROPLET_ASSERT(state_ != State::TERM && state_ != State::EXCEPT &&
-                 "已结束的协程不能 resume");
-
-  SetThis(this);
-  state_ = State::EXEC;
-  // data 传 this：entry 首次进入时据此取回 Fiber*（fcontext 没有类似
-  // makecontext 的闭包参数，指针跟着切换传过去）。
-  //
-  // fcontext 与 ucontext 的关键差异：m_ctx 不会被自动更新，本次切换后
-  // 协程的新暂停点在"返回值"里（t.fctx 指向协程栈上最新保存的寄存器
-  // 区域），必须存回 ctx_ 作为下一次 resume 的恢复点，否则会重新进入
-  // make_fcontext 布置的初始入口。
-  ctx_ = detail::jump_fcontext(ctx_, this).fctx;
-  // 回到这里说明协程 yield 或结束，恢复线程的"当前协程"登记。
-  SetThis(prev.get());
-}
-
-void Fiber::yield_to_hold() { yield_to(State::HOLD); }
-
-void Fiber::yield_to_ready() { yield_to(State::READY); }
-
-void Fiber::yield_to(State state) {
-  Ptr curr = GetThis();
-  DROPLET_ASSERT(curr->stack_ && "主协程没有独立栈，不能 yield");
-  DROPLET_ASSERT(curr->state_ == State::EXEC);
-
-  curr->state_ = state;
-  // 被再次 resume 时，这次 jump 会"返回"，此时恢复者可能已变化，
-  // 因此要用返回的 transfer 更新 back_ctx_。
-  detail::transfer_t t = detail::jump_fcontext(curr->back_ctx_, curr.get());
-  curr->back_ctx_ = t.fctx;
-}
-
-void Fiber::SetThis(Fiber* f) {
-  // 通过 shared_from_this 登记，协程执行期间线程自己持有一份引用；
-  // 主协程同样成立（其所有权最终在 thread_local 上）。
-  t_cur_holder = f ? f->shared_from_this() : nullptr;
-  t_cur = f;
-}
-
-Fiber::Ptr Fiber::GetThis() {
-  if (!t_cur) {
-    // 每线程首个协程：主协程，代表线程自身的栈，生命周期到线程退出。
-    Ptr main(new Fiber());
-    t_cur = main.get();
-    t_cur_holder = std::move(main);
+  {
+    std::lock_guard lock(impl_->exceptionMutex);
+    impl_->exception = nullptr;
   }
-  return t_cur_holder;
+
+  impl_->callback = std::move(callback);
+  impl_->caller = {};
+  impl_->context = std::move(new_context);
+  impl_->waitReason.store(WaitReason::None, std::memory_order_relaxed);
+  impl_->parked.store(true, std::memory_order_relaxed);
+  impl_->suspendState.store(State::INIT, std::memory_order_relaxed);
+  impl_->state.store(State::INIT, std::memory_order_release);
 }
 
-u64 Fiber::GetFiberId() { return t_cur ? t_cur->id_ : 0; }
+Fiber::State Fiber::resume() {
+  State state = impl_->state.load(std::memory_order_acquire);
+  // INIT -> READY -> EXEC
+  if (state == State::INIT) {
+    if (!impl_->state.compare_exchange_strong(state, State::READY,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+      throw std::logic_error(
+          "fiber state changed concurrently while becoming ready");
+    }
+    state = State::READY;
+  }
 
-u64 Fiber::TotalFibers() { return s_fiber_count.load(std::memory_order_relaxed); }
+  if (state != State::READY) {
+    throw std::logic_error("only INIT or READY fiber can be resumed");
+  }
 
-// ---------------------------------------------------------------------------
-// 协程体执行
-// ---------------------------------------------------------------------------
+  if (!impl_->state.compare_exchange_strong(state, State::EXEC,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+    throw std::logic_error("fiber was resumed concurrently");
+  }
 
-void Fiber::entry(detail::transfer_t from) {
-  auto* self = static_cast<Fiber*>(from.data);
-  // 记住恢复者的上下文：yield 与结束收尾都跳回它。
-  self->back_ctx_ = from.fctx;
-  self->run();
-  // run() 末尾已跳回恢复者，不会到达这里；若真到达，
-  // make_fcontext 的 finish 桩会以 _exit 兜底终止进程。
+  // FOCUSPOINT: parked 标识协程是否已完全切出且 context 已安全写回，用于防止跨线程交接时读到未归位的 context
+  while (!impl_->parked.load(std::memory_order_acquire)) {
+    impl_->parked.wait(false, std::memory_order_acquire);
+  }
+
+  if (!impl_->context) {
+    impl_->suspendState.store(State::EXCEPT, std::memory_order_relaxed);
+    impl_->state.store(State::EXCEPT, std::memory_order_release);
+    throw std::logic_error("fiber has no resumable Boost.Context state");
+  }
+
+  impl_->parked.store(false, std::memory_order_relaxed);
+  try {
+    CurrentFiberGuard current_guard(this);
+    // FOCUSPOINT: parked就是用来防止这里的resume是通过YieldToReady返回，
+    // 但是还没有完成对impl_->context赋值操作就被另一个线程抢走使用
+    impl_->context = std::move(impl_->context).resume();
+  } catch (...) {
+    if (impl_->state.load(std::memory_order_acquire) == State::EXEC) {
+      {
+        std::lock_guard lock(impl_->exceptionMutex);
+        impl_->exception = std::current_exception();
+      }
+      impl_->suspendState.store(State::EXCEPT, std::memory_order_relaxed);
+      impl_->state.store(State::EXCEPT, std::memory_order_release);
+    }
+    impl_->parked.store(true, std::memory_order_release);
+    impl_->parked.notify_all();
+    throw;
+  }
+  const State suspend_state =
+      impl_->suspendState.load(std::memory_order_acquire);
+  impl_->parked.store(true, std::memory_order_release);
+  impl_->parked.notify_all();
+  return suspend_state;
+}
+
+void Fiber::yield(State target, WaitReason reason) {
+  impl_->waitReason.store(reason, std::memory_order_relaxed);
+  State expected = State::EXEC;
+  if (!impl_->state.compare_exchange_strong(expected, target,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+    impl_->waitReason.store(WaitReason::None, std::memory_order_relaxed);
+    throw std::logic_error("only running fiber can yield");
+  }
+  impl_->suspendState.store(target, std::memory_order_release);
+  if (!impl_->caller) {
+    impl_->state.store(State::EXCEPT, std::memory_order_release);
+    throw std::logic_error("fiber has no caller context to yield to");
+  }
+  // 回到caller继续执行
+  impl_->caller = std::move(impl_->caller).resume();
+}
+
+void Fiber::YieldToReady() {
+  if (g_currentFiber == nullptr) {
+    throw std::logic_error("YieldToReady must be called inside a fiber");
+  }
+  g_currentFiber->yield(State::READY, WaitReason::None);
+}
+
+void Fiber::YieldToHold(WaitReason reason) {
+  if (g_currentFiber == nullptr) {
+    throw std::logic_error("YieldToHold must be called inside a fiber");
+  }
+  if (reason == WaitReason::None) {
+    throw std::invalid_argument("waiting fiber requires a wait reason");
+  }
+  g_currentFiber->yield(State::WAITING, reason);
+}
+
+// 仅可在该协程结束或者异常状态下reset
+void Fiber::reset(Callback callback) {
+  const State state = impl_->state.load(std::memory_order_acquire);
+  if (state != State::TERM && state != State::EXCEPT) {
+    throw std::logic_error("fiber can only be reset after TERM or EXCEPT");
+  }
+  if (g_currentFiber == this) {
+    throw std::logic_error("running fiber cannot reset itself");
+  }
+  initializeContext(std::move(callback));
+}
+
+bool Fiber::wake() noexcept {
+  if (impl_->state.load(std::memory_order_acquire) != State::WAITING) {
+    return false;
+  }
+  impl_->waitReason.store(WaitReason::None, std::memory_order_relaxed);
+  State expected = State::WAITING;
+  if (!impl_->state.compare_exchange_strong(expected, State::READY,
+                                            std::memory_order_release,
+                                            std::memory_order_relaxed)) {
+    return false;
+  }
+  return true;
 }
 
 void Fiber::run() {
-  state_ = State::EXEC;
   try {
-    cb_();
-  } catch (const std::exception& e) {
-    // 异常不能跨协程栈传播（对方栈帧早已不同），转成 EXCEPT 状态上报。
-    exception_ = std::current_exception();
-    state_ = State::EXCEPT;
-    DROPLET_LOG_ERROR(GetRootLogger())
-        << "Fiber 未捕获异常 what=" << e.what();
+    impl_->callback();
+    // 正常执行结束的状态
+    impl_->callback = nullptr;
+    impl_->waitReason.store(WaitReason::None, std::memory_order_relaxed);
+    impl_->suspendState.store(State::TERM, std::memory_order_relaxed);
+    impl_->state.store(State::TERM, std::memory_order_release);
+  } catch (const boost::context::detail::forced_unwind&) {
+    throw;
   } catch (...) {
-    exception_ = std::current_exception();
-    state_ = State::EXCEPT;
-    DROPLET_LOG_ERROR(GetRootLogger())
-        << "Fiber 未捕获未知异常";
+    {
+      std::lock_guard lock(impl_->exceptionMutex);
+      impl_->exception = std::current_exception();
+    }
+    impl_->callback = nullptr;
+    impl_->waitReason.store(WaitReason::None, std::memory_order_relaxed);
+    impl_->suspendState.store(State::EXCEPT, std::memory_order_relaxed);
+    impl_->state.store(State::EXCEPT, std::memory_order_release);
   }
-  cb_ = nullptr;
-  if (state_ == State::EXEC) {
-    state_ = State::TERM;
+}
+
+u64 Fiber::getId() const noexcept { return impl_->id; }
+
+Fiber::State Fiber::getState() const noexcept {
+  return impl_->state.load(std::memory_order_acquire);
+}
+
+Fiber::WaitReason Fiber::getWaitReason() const noexcept {
+  return impl_->waitReason.load(std::memory_order_acquire);
+}
+
+std::size_t Fiber::getStackSize() const noexcept {
+  return impl_->options.stackSize;
+}
+
+bool Fiber::hasGuardPage() const noexcept { return impl_->options.guardPage; }
+std::exception_ptr Fiber::getException() const noexcept {
+  std::lock_guard lock(impl_->exceptionMutex);
+  return impl_->exception;
+}
+
+void Fiber::rethrowIfFailed() const {
+  if (const std::exception_ptr exception = getException()) {
+    std::rethrow_exception(exception);
   }
-  // 跳回恢复者：此时 t_cur_holder 仍持有本协程，跨过这次切换、
-  // 恢复者执行 SetThis(prev) 之后，本协程的引用才交还给外部。
-  (void)detail::jump_fcontext(back_ctx_, this);
-  // 不可达；abort 而不是返回，避免落入汇编的 finish->_exit 掩盖错误。
-  std::abort();
+}
+
+Fiber* Fiber::Current() noexcept { return g_currentFiber; }
+
+Fiber::ptr Fiber::GetThis() {
+  Fiber* current = Current();
+  if (current == nullptr) {
+    return nullptr;
+  }
+  ptr owner = current->weak_from_this().lock();
+  if (!owner) {
+    throw std::logic_error("current fiber is not owned by std::shared_ptr");
+  }
+  return owner;
+}
+
+u64 Fiber::GetFiberId() noexcept {
+  return g_currentFiber == nullptr ? 0 : g_currentFiber->getId();
+}
+
+u64 Fiber::TotalFibers() noexcept {
+  return g_fiberCount.load(std::memory_order_relaxed);
+}
+
+
+std::string_view Fiber::StateName(State state) noexcept {
+  switch (state) {
+#define XX(name)    \
+  case State::name: \
+    return #name;
+    XX(INIT)
+    XX(READY)
+    XX(EXEC)
+    XX(WAITING)
+    XX(TERM)
+    XX(EXCEPT)
+#undef XX
+  }
+  return "UNKNOWN";
+}
+
+std::string_view Fiber::WaitReasonName(WaitReason reason) noexcept {
+  switch (reason) {
+    case WaitReason::None:
+      return "NONE";
+    case WaitReason::IO:
+      return "IO";
+    case WaitReason::Timer:
+      return "TIMER";
+    case WaitReason::Semaphore:
+      return "SEMAPHORE";
+    case WaitReason::External:
+      return "EXTERNAL";
+  }
+  return "UNKNOWN";
 }
 
 }  // namespace droplet

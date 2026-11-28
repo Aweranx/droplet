@@ -134,7 +134,7 @@ ssize_t DoIo(int fd, OriginFunction function, const char* /*name*/,
     }
 
     IOManager* iom = IOManager::GetThis();
-    Fiber::Ptr current = Fiber::GetThis();
+    Fiber::ptr current = Fiber::GetThis();
     if (!iom || !current || current->getStackSize() == 0) {
       return result;
     }

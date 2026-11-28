@@ -5,15 +5,13 @@ cmake_minimum_required(VERSION 4.0)
 # FORCE 会覆盖命令行或已有缓存中的编译器设置，如需支持其他工具链可移除此处。
 set(CMAKE_C_COMPILER "/usr/bin/gcc" CACHE FILEPATH "C compiler" FORCE)
 set(CMAKE_CXX_COMPILER "/usr/bin/g++" CACHE FILEPATH "C++ compiler" FORCE)
-# 协程模块的 fcontext 上下文切换是手写汇编（.S），同样固定用 gcc 驱动汇编。
-set(CMAKE_ASM_COMPILER "/usr/bin/gcc" CACHE FILEPATH "ASM compiler" FORCE)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS ON)
 
 # 声明项目名称、版本及启用的语言。
-project(droplet VERSION 0.1.0 LANGUAGES CXX C ASM)
+project(droplet VERSION 0.1.0 LANGUAGES CXX C)
 
 # 给clangd提供解析配置
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -52,6 +50,7 @@ include(cmake/dropletDependencies.cmake)
 include(cmake/functions.cmake)
 
 # 主库始终参与构建；测试和工具按对应开关选择性加入。
+add_subdirectory(cmake/boost-context)
 add_subdirectory(droplet)
 if(DROPLET_BUILD_EXAMPLES)
     add_subdirectory(examples)

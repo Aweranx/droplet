@@ -82,7 +82,7 @@ class DROPLET_API IOManager final : public Scheduler, public TimerManager {
 
  private:
   struct EventContext {
-    Fiber::Ptr fiber;
+    Fiber::ptr fiber;
     std::function<void()> cb;
 
     [[nodiscard]] bool empty() const noexcept {
