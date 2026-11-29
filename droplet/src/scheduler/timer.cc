@@ -1,223 +1,273 @@
-#include "droplet/scheduler/timer.h"
+#include <droplet/macros.h>
+#include <droplet/scheduler/timer.h>
 #include <droplet/types.h>
 
-#include <droplet/macros.h>
-
 #include <algorithm>
-#include <chrono>
+#include <iterator>
 #include <limits>
-#include <utility>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
+#include <stdexcept>
 
 namespace droplet {
 
 namespace {
 
-u64 NowMilliseconds() noexcept {
-  using namespace std::chrono;
-  return static_cast<u64>(
-      duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
-          .count());
+[[nodiscard]] Timer::Duration CheckedDuration(u64 milliseconds) {
+  using Rep = Timer::Duration::rep;
+  constexpr auto MAX = static_cast<u64>(std::numeric_limits<Rep>::max());
+  if (milliseconds > MAX) {
+    throw std::overflow_error("timer interval exceeds milliseconds range");
+  }
+  return Timer::Duration(static_cast<Rep>(milliseconds));
 }
 
 }  // namespace
 
+struct Timer::Comparator {
+  bool operator()(const Timer::ptr& lhs, const Timer::ptr& rhs) const noexcept {
+    if (lhs == rhs) {
+      return false;
+    }
+    if (!lhs) {
+      return true;
+    }
+    if (!rhs) {
+      return false;
+    }
+    if (lhs->next_ != rhs->next_) {
+      return lhs->next_ < rhs->next_;
+    }
+    return lhs.get() < rhs.get();
+  }
+};
+
+struct TimerManager::Impl {
+  mutable std::shared_mutex mutex;
+  std::set<Timer::ptr, Timer::Comparator> timers;
+};
+
+Timer::Timer(Duration interval, Callback callback, bool recurring,
+             TimerManager* manager)
+    : interval_(interval),
+      next_(Clock::now() + interval),
+      callback_(std::move(callback)),
+      manager_(manager),
+      recurring_(recurring) {}
+
 bool Timer::cancel() {
-  TimerManager* manager = manager_.load(std::memory_order_acquire);
-  return manager && manager->cancelTimer(*this);
+  auto* manager = manager_.load();
+  return manager != nullptr && manager->cancel(shared_from_this());
 }
 
 bool Timer::refresh() {
-  TimerManager* manager = manager_.load(std::memory_order_acquire);
-  return manager && manager->refreshTimer(*this);
+  auto* manager = manager_.load();
+  return manager != nullptr && manager->refresh(shared_from_this());
 }
 
-bool Timer::reset(u64 ms, bool from_now) {
-  TimerManager* manager = manager_.load(std::memory_order_acquire);
-  return manager && manager->resetTimer(*this, ms, from_now);
+bool Timer::reset(Duration interval, bool from_now) {
+  auto* manager = manager_.load();
+  return manager != nullptr &&
+         manager->reset(shared_from_this(), interval, from_now);
 }
 
-TimerManager::~TimerManager() { clearTimers(); }
+bool Timer::reset(u64 milliseconds, bool from_now) {
+  return reset(CheckedDuration(milliseconds), from_now);
+}
 
-TimerManager::TimerPtr TimerManager::addTimer(u64 ms,
-                                              std::function<void()> cb,
-                                              bool recurring) {
-  DROPLET_ASSERT(cb);
-  if (!cb) {
-    return nullptr;
-  }
+TimerManager::TimerManager() : impl_(std::make_unique<Impl>()) {}
+TimerManager::~TimerManager() { cancelAllTimers(); }
 
-  const u64 now = NowMilliseconds();
-  TimerPtr timer;
-  bool at_front = false;
+Timer::ptr TimerManager::addTimer(Duration interval, Callback callback,
+                                  bool recurring) {
+  ASSERT_RETVAL2(callback && (interval > Duration::zero() ||
+                              (interval == Duration::zero() && !recurring)),
+                 nullptr, "invalid params when adding timer");
+  Timer::ptr timer(new Timer(interval, std::move(callback), recurring, this));
+  bool inserted_at_front = false;
   {
-    std::lock_guard<std::mutex> lock(timer_mutex_);
-    timer = TimerPtr(new Timer(this, ms, std::move(cb), recurring, now + ms,
-                               next_sequence_++));
-    at_front = timers_.empty() || TimerComparator{}(timer, *timers_.begin());
-    timers_.insert(timer);
+    // 判断该timer是否插入在最前面
+    std::unique_lock lock(impl_->mutex);
+    const auto inserted_it = impl_->timers.insert(timer).first;
+    inserted_at_front = inserted_it == impl_->timers.begin();
   }
-  if (at_front) {
+  if (inserted_at_front) {
     onTimerInsertedAtFront();
   }
   return timer;
 }
 
-TimerManager::TimerPtr TimerManager::addConditionTimer(
-    u64 ms, std::function<void()> cb, std::weak_ptr<void> condition,
-    bool recurring) {
-  DROPLET_ASSERT(cb);
-  if (!cb) {
-    return nullptr;
-  }
+Timer::ptr TimerManager::addTimer(u64 milliseconds, Callback callback,
+                                  bool recurring) {
+  return addTimer(CheckedDuration(milliseconds), std::move(callback),
+                  recurring);
+}
 
+Timer::ptr TimerManager::addConditionTimer(Duration interval, Callback callback,
+                                           std::weak_ptr<void> condition,
+                                           bool recurring) {
+  ASSERT_RETVAL2(callback, nullptr,
+                 "condition timer callback must not be empty");
   return addTimer(
-      ms,
-      [condition = std::move(condition), cb = std::move(cb)]() mutable {
-        if (condition.lock()) {
-          cb();
+      interval,
+      [condition = std::move(condition),
+       callback = std::move(callback)]() mutable {
+        if (auto c = condition.lock()) {
+          callback();
         }
       },
       recurring);
 }
 
-u64 TimerManager::getNextTimer() const {
-  std::lock_guard<std::mutex> lock(timer_mutex_);
-  if (timers_.empty()) {
-    return std::numeric_limits<u64>::max();
-  }
-
-  const u64 now = NowMilliseconds();
-  const u64 next = (*timers_.begin())->next_;
-  return next <= now ? 0 : next - now;
+Timer::ptr TimerManager::addConditionTimer(u64 milliseconds, Callback callback,
+                                           std::weak_ptr<void> condition,
+                                           bool recurring) {
+  return addConditionTimer(CheckedDuration(milliseconds), std::move(callback),
+                           std::move(condition), recurring);
 }
 
-void TimerManager::listExpiredCallbacks(
-    std::vector<std::function<void()>>& cbs) {
-  const u64 now = NowMilliseconds();
+std::optional<TimerManager::Duration> TimerManager::getNextTimeout() const {
+  std::shared_lock lock(impl_->mutex);
+  if (impl_->timers.empty()) {
+    return std::nullopt;
+  }
+  const Clock::time_point now = Clock::now();
+  const Clock::time_point next = (*impl_->timers.begin())->next_;
+  if (next <= now) {
+    return Duration::zero();
+  }
+  return std::chrono::ceil<Duration>(next - now);
+}
 
+u64 TimerManager::getNextTimer() const {
+  const std::optional<Duration> timeout = getNextTimeout();
+  if (!timeout) {
+    return INVALID64;
+  }
+  return static_cast<u64>(timeout->count());
+}
+
+void TimerManager::listExpiredCb(std::vector<Callback>& callbacks) {
+  std::vector<Callback> expired_callbacks;
+  const Clock::time_point now = Clock::now();
   {
-    std::lock_guard<std::mutex> lock(timer_mutex_);
-    while (!timers_.empty()) {
-      auto it = timers_.begin();
-      TimerPtr timer = *it;
-      if (timer->next_ > now) {
-        break;
-      }
+    std::unique_lock lock(impl_->mutex);
+    auto end = impl_->timers.begin();
+    while (end != impl_->timers.end() && (*end)->next_ <= now) {
+      ++end;
+    }
+    if (end == impl_->timers.begin()) {
+      return;
+    }
 
-      timers_.erase(it);
-      if (timer->canceled_.load(std::memory_order_acquire)) {
-        continue;
-      }
-
+    std::vector<Timer::ptr> expired(impl_->timers.begin(), end);
+    impl_->timers.erase(impl_->timers.begin(), end);
+    expired_callbacks.reserve(expired.size());
+    for (const Timer::ptr& timer : expired) {
       if (timer->recurring_) {
-        // 0ms recurring timer 也必须向前推进，否则同一次扫描会无限
-        // 重新命中同一个定时器。
-        timer->next_ =
-            now + std::max<u64>(timer->ms_.load(std::memory_order_acquire),
-                                     1);
-        timers_.insert(timer);
-        cbs.push_back(timer->cb_);
+        expired_callbacks.push_back(timer->callback_);
+        timer->next_ = now + timer->interval_;
+        impl_->timers.insert(timer);
       } else {
-        timer->canceled_.store(true, std::memory_order_release);
-        timer->manager_.store(nullptr, std::memory_order_release);
-        cbs.push_back(std::move(timer->cb_));
+        expired_callbacks.push_back(std::move(timer->callback_));
+        timer->manager_ = nullptr;
       }
     }
   }
+  callbacks.reserve(callbacks.size() + expired_callbacks.size());
+  std::move(expired_callbacks.begin(), expired_callbacks.end(),
+            std::back_inserter(callbacks));
 }
 
 bool TimerManager::hasTimer() const {
-  std::lock_guard<std::mutex> lock(timer_mutex_);
-  return !timers_.empty();
+  std::shared_lock lock(impl_->mutex);
+  return !impl_->timers.empty();
 }
 
-void TimerManager::onTimerInsertedAtFront() {}
-
-void TimerManager::clearTimers() noexcept {
-  std::lock_guard<std::mutex> lock(timer_mutex_);
-  for (auto& timer : timers_) {
-    timer->canceled_.store(true, std::memory_order_release);
-    timer->manager_.store(nullptr, std::memory_order_release);
-    timer->cb_ = nullptr;
+void TimerManager::cancelAllTimers() {
+  // 如果callback捕获的对象析构时要获取impl_->mutex
+  // 在lock存在期间就有可能造成死锁，所以需要利用discarded_callbacks
+  // 把callback的生命周期延长到lock之后
+  std::vector<Callback> discarded_callbacks;
+  {
+    std::unique_lock lock(impl_->mutex);
+    discarded_callbacks.reserve(impl_->timers.size());
+    for (const Timer::ptr& timer : impl_->timers) {
+      timer->manager_ = nullptr;
+      if (timer->callback_) {
+        discarded_callbacks.push_back(std::move(timer->callback_));
+      }
+    }
+    impl_->timers.clear();
   }
-  timers_.clear();
 }
 
-bool TimerManager::cancelTimer(Timer& timer) {
-  std::lock_guard<std::mutex> lock(timer_mutex_);
-  if (timer.manager_.load(std::memory_order_acquire) != this ||
-      timer.canceled_.load(std::memory_order_acquire)) {
-    return false;
+bool TimerManager::cancel(const Timer::ptr& timer) {
+  [[maybe_unused]] Callback discarded_callback;
+  {
+    std::unique_lock lock(impl_->mutex);
+    if (!timer || timer->manager_ != this || !timer->callback_) {
+      return false;
+    }
+    const auto it = impl_->timers.find(timer);
+    if (it == impl_->timers.end()) {
+      return false;
+    }
+    impl_->timers.erase(it);
+    timer->manager_ = nullptr;
+    discarded_callback = std::move(timer->callback_);
   }
-
-  TimerPtr ptr = timer.shared_from_this();
-  auto it = timers_.find(ptr);
-  if (it == timers_.end()) {
-    return false;
-  }
-
-  timers_.erase(it);
-  timer.canceled_.store(true, std::memory_order_release);
-  timer.manager_.store(nullptr, std::memory_order_release);
-  timer.cb_ = nullptr;
   return true;
 }
 
-bool TimerManager::refreshTimer(Timer& timer) {
-  bool at_front = false;
-  {
-    std::lock_guard<std::mutex> lock(timer_mutex_);
-    if (timer.manager_.load(std::memory_order_acquire) != this ||
-        timer.canceled_.load(std::memory_order_acquire)) {
-      return false;
-    }
-
-    TimerPtr ptr = timer.shared_from_this();
-    auto it = timers_.find(ptr);
-    if (it == timers_.end()) {
-      return false;
-    }
-    timers_.erase(it);
-    timer.next_ =
-        NowMilliseconds() + timer.ms_.load(std::memory_order_acquire);
-    at_front = timers_.empty() || TimerComparator{}(ptr, *timers_.begin());
-    timers_.insert(std::move(ptr));
+bool TimerManager::refresh(const Timer::ptr& timer) {
+  std::unique_lock lock(impl_->mutex);
+  if (!timer || timer->manager_ != this || !timer->callback_) {
+    return false;
   }
+  const auto it = impl_->timers.find(timer);
+  if (it == impl_->timers.end()) {
+    return false;
+  }
+  impl_->timers.erase(it);
+  timer->next_ = Clock::now() + timer->interval_;
+  impl_->timers.insert(timer);
+  return true;
+}
 
-  if (at_front) {
+bool TimerManager::reset(const Timer::ptr& timer, Duration interval,
+                         bool from_now) {
+  ASSERT_RETVAL(timer && (interval > Duration::zero() ||
+                          (!timer->recurring_ && interval == Duration::zero())),
+                false);
+  bool inserted_at_front = false;
+  {
+    std::unique_lock lock(impl_->mutex);
+    if (!timer || timer->manager_ != this || !timer->callback_) {
+      return false;
+    }
+    const auto it = impl_->timers.find(timer);
+    if (it == impl_->timers.end()) {
+      return false;
+    }
+    const Clock::time_point start =
+        from_now ? Clock::now() : timer->next_ - timer->interval_;
+    impl_->timers.erase(it);
+    timer->interval_ = interval;
+    timer->next_ = start + interval;
+    const auto inserted_it = impl_->timers.insert(timer).first;
+    inserted_at_front = inserted_it == impl_->timers.begin();
+  }
+  if (inserted_at_front) {
     onTimerInsertedAtFront();
   }
   return true;
 }
 
-bool TimerManager::resetTimer(Timer& timer, u64 ms, bool from_now) {
-  bool at_front = false;
-  {
-    std::lock_guard<std::mutex> lock(timer_mutex_);
-    if (timer.manager_.load(std::memory_order_acquire) != this ||
-        timer.canceled_.load(std::memory_order_acquire)) {
-      return false;
-    }
-
-    TimerPtr ptr = timer.shared_from_this();
-    auto it = timers_.find(ptr);
-    if (it == timers_.end()) {
-      return false;
-    }
-    timers_.erase(it);
-
-    const u64 old_ms = timer.ms_.load(std::memory_order_acquire);
-    const u64 start = from_now ? NowMilliseconds() : timer.next_ - old_ms;
-    timer.ms_.store(ms, std::memory_order_release);
-    timer.next_ = start + ms;
-    at_front = timers_.empty() || TimerComparator{}(ptr, *timers_.begin());
-    timers_.insert(std::move(ptr));
-  }
-
-  if (at_front) {
-    onTimerInsertedAtFront();
-  }
-  return true;
+bool TimerManager::reset(const Timer::ptr& timer, u64 milliseconds,
+                         bool from_now) {
+  return reset(timer, CheckedDuration(milliseconds), from_now);
 }
 
 }  // namespace droplet
