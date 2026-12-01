@@ -199,7 +199,8 @@ void Scheduler::run() {
     if (fetched.tickleOthers) {
       tickle();
     }
-    // 执行idle_fiber或退出
+    // FOCUSPOINT:当任务队列为空时，切到idle_fiber
+    // 在iomanager中为epoll_wait阻塞，当epoll_wait带着任务返回，再接着fetchTask
     if (!fetched.task.valid()) {
       if (canStop()) {
         break;

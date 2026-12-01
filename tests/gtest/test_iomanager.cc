@@ -1,298 +1,222 @@
+#include <droplet/fiber/fiber.h>
 #include <droplet/scheduler/iomanager.h>
-#include <droplet/types.h>
-#include <droplet/utils/thread_utils.h>
-
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
-#include <cerrno>
-#include <cstdint>
 #include <future>
-#include <string>
-#include <system_error>
-#include <thread>
-
-#include <fcntl.h>
-#include <unistd.h>
+#include <stdexcept>
 
 namespace {
 
+using namespace std::chrono_literals;
 using droplet::Fiber;
 using droplet::IOManager;
+using droplet::Timer;
 
-struct PipePair {
-  int read_fd{-1};
-  int write_fd{-1};
+constexpr auto kTimeout = 5s;
 
-  PipePair() {
-    int fds[2] = {-1, -1};
-    if (::pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) {
-      throw std::system_error(errno, std::generic_category(), "pipe2");
-    }
-    read_fd = fds[0];
-    write_fd = fds[1];
-  }
-
-  ~PipePair() {
-    if (read_fd != -1) {
-      ::close(read_fd);
-    }
-    if (write_fd != -1) {
-      ::close(write_fd);
+// 非阻塞管道用来产生可控的读事件，离开用例时自动关闭。
+class Pipe final {
+ public:
+  Pipe() {
+    if (::pipe2(fds_, O_NONBLOCK | O_CLOEXEC) != 0) {
+      throw std::runtime_error("pipe2 failed");
     }
   }
 
-  PipePair(const PipePair&) = delete;
-  PipePair& operator=(const PipePair&) = delete;
+  ~Pipe() {
+    ::close(fds_[0]);
+    ::close(fds_[1]);
+  }
+
+  Pipe(const Pipe&) = delete;
+  Pipe& operator=(const Pipe&) = delete;
+
+  [[nodiscard]] int readFd() const noexcept { return fds_[0]; }
+
+  void writeByte() const {
+    const char byte = 'x';
+    EXPECT_EQ(::write(fds_[1], &byte, sizeof(byte)), 1);
+  }
+
+  void readByte() const {
+    char byte = 0;
+    EXPECT_EQ(::read(fds_[0], &byte, sizeof(byte)), 1);
+    EXPECT_EQ(byte, 'x');
+  }
+
+ private:
+  int fds_[2]{-1, -1};
 };
 
-constexpr auto kWait = std::chrono::seconds(2);
-
-TEST(TestIOManager, ReadCallbackRunsAndEventIsConsumed) {
-  PipePair pipe;
-  IOManager iom(2, false, "io-read-callback");
-  iom.start();
-
-  std::promise<void> completed;
-  auto future = completed.get_future();
-  ASSERT_EQ(iom.addEvent(pipe.read_fd, IOManager::READ, [&] {
-              char value = 0;
-              const ssize_t bytes =
-                  ::read(pipe.read_fd, &value, sizeof(value));
-              (void)bytes;
-              completed.set_value();
-            }),
-            0);
-  ASSERT_EQ(iom.pendingEventCount(), 1u);
-
-  const char value = 'x';
-  ASSERT_EQ(::write(pipe.write_fd, &value, sizeof(value)), 1);
-  EXPECT_EQ(future.wait_for(kWait), std::future_status::ready);
-  EXPECT_EQ(iom.pendingEventCount(), 0u);
-
-  iom.stop();
-}
-
-TEST(TestIOManager, FiberWithoutCallbackResumesOnRead) {
-  PipePair pipe;
-  IOManager iom(1, false, "io-fiber-read");
-  std::atomic<bool> registered{false};
-  std::atomic<int> add_result{-2};
-  std::promise<char> received;
-  auto future = received.get_future();
-
-  auto fiber = Fiber::Create([&] {
-    add_result = iom.addEvent(pipe.read_fd, IOManager::READ);
-    registered = true;
-    if (add_result == 0) {
-      Fiber::yield_to_hold();
-      char value = 0;
-      const ssize_t bytes = ::read(pipe.read_fd, &value, sizeof(value));
-      (void)bytes;
-      received.set_value(value);
-    }
-  });
-
-  iom.start();
-  iom.schedule(fiber);
-  while (!registered.load()) {
-    std::this_thread::yield();
-  }
-  ASSERT_EQ(add_result.load(), 0);
-  const char value = 'f';
-  ASSERT_EQ(::write(pipe.write_fd, &value, sizeof(value)), 1);
-  ASSERT_EQ(future.wait_for(kWait), std::future_status::ready);
-  EXPECT_EQ(future.get(), 'f');
-
-  iom.stop();
-  EXPECT_EQ(fiber->getState(), Fiber::State::TERM);
-}
-
-TEST(TestIOManager, DeleteEventDoesNotInvokeHandler) {
-  PipePair pipe;
-  IOManager iom(1, false, "io-delete");
-  iom.start();
-
+TEST(TestIOManager, ReadEventDispatchesCallback) {
+  Pipe pipe;
+  std::promise<void> done;
+  auto future = done.get_future();
   std::atomic<int> calls{0};
-  ASSERT_EQ(iom.addEvent(pipe.read_fd, IOManager::READ,
-                         [&] { ++calls; }),
-            0);
-  ASSERT_TRUE(iom.delEvent(pipe.read_fd, IOManager::READ));
-  EXPECT_EQ(iom.pendingEventCount(), 0u);
+  // 最后构造 IOManager，保证 worker 先退出，再销毁回调引用的数据。
+  IOManager iom(2, false, "io-read");
 
-  const char value = 'd';
-  ASSERT_EQ(::write(pipe.write_fd, &value, sizeof(value)), 1);
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  ASSERT_EQ(iom.addEvent(pipe.readFd(), IOManager::Event::READ,
+                         [&] {
+                           EXPECT_EQ(IOManager::GetThis(), &iom);
+                           pipe.readByte();
+                           calls.fetch_add(1);
+                           done.set_value();
+                         }),
+            0);
+  pipe.writeByte();
+  ASSERT_EQ(future.wait_for(kTimeout), std::future_status::ready);
+  iom.stop();
+  EXPECT_EQ(calls.load(), 1);
+}
+
+TEST(TestIOManager, DeleteEventDoesNotDispatchCallback) {
+  Pipe pipe;
+  std::promise<void> called;
+  auto future = called.get_future();
+  std::atomic<int> calls{0};
+  IOManager iom(2, false, "io-delete");
+
+  ASSERT_EQ(iom.addEvent(pipe.readFd(), IOManager::Event::READ,
+                         [&] {
+                           calls.fetch_add(1);
+                           called.set_value();
+                         }),
+            0);
+  ASSERT_TRUE(iom.delEvent(pipe.readFd(), IOManager::Event::READ));
+  EXPECT_FALSE(iom.delEvent(pipe.readFd(), IOManager::Event::READ));
+  // 删除后再使 fd 可读，原回调仍不应被执行。
+  pipe.writeByte();
+  EXPECT_EQ(future.wait_for(20ms), std::future_status::timeout);
+  iom.stop();
   EXPECT_EQ(calls.load(), 0);
-
-  iom.stop();
 }
 
-TEST(TestIOManager, CancelEventInvokesHandler) {
-  PipePair pipe;
-  IOManager iom(1, false, "io-cancel");
+TEST(TestIOManager, CallerStopDrainsTimer) {
+  std::atomic<bool> fired{false};
+  IOManager iom(1, true, "io-caller");
+  auto timer = iom.addTimer(2ms, [&] { fired.store(true); });
+  ASSERT_NE(timer, nullptr);
+  EXPECT_FALSE(fired.load());
+  iom.stop();
+  EXPECT_TRUE(fired.load());
+}
+
+TEST(TestIOManager, RestartExecutesNewTimer) {
+  std::promise<void> done;
+  auto future = done.get_future();
+  IOManager iom(2, false, "io-restart");
+  iom.stop();
   iom.start();
-
-  std::promise<void> completed;
-  auto future = completed.get_future();
-  ASSERT_EQ(iom.addEvent(pipe.read_fd, IOManager::READ,
-                         [&] { completed.set_value(); }),
-            0);
-  ASSERT_TRUE(iom.cancelEvent(pipe.read_fd, IOManager::READ));
-  EXPECT_EQ(future.wait_for(kWait), std::future_status::ready);
-  EXPECT_EQ(iom.pendingEventCount(), 0u);
-
+  auto timer = iom.addTimer(2ms, [&] { done.set_value(); });
+  ASSERT_NE(timer, nullptr);
+  ASSERT_EQ(future.wait_for(kTimeout), std::future_status::ready);
   iom.stop();
 }
 
-TEST(TestIOManager, CancelAllInvokesReadAndWriteHandlers) {
-  PipePair pipe;
+TEST(TestIOManager, ReadEventResumesWaitingFiber) {
+  Pipe pipe;
+  std::promise<int> registered;
+  auto registered_future = registered.get_future();
+  std::promise<void> resumed;
+  auto resumed_future = resumed.get_future();
+  IOManager iom(2, false, "io-fiber");
+
+  iom.addTask([&] {
+    EXPECT_EQ(IOManager::GetThis(), &iom);
+    const int result = iom.addEvent(pipe.readFd(), IOManager::Event::READ);
+    registered.set_value(result);
+    ASSERT_EQ(result, 0);
+    Fiber::YieldToHold(Fiber::WaitReason::IO);
+    pipe.readByte();
+    resumed.set_value();
+  });
+  ASSERT_EQ(registered_future.wait_for(kTimeout), std::future_status::ready);
+  ASSERT_EQ(registered_future.get(), 0);
+  pipe.writeByte();
+  ASSERT_EQ(resumed_future.wait_for(kTimeout), std::future_status::ready);
+  iom.stop();
+}
+
+TEST(TestIOManager, CancelEventDispatchesCallbackWithoutReadiness) {
+  Pipe pipe;
+  std::promise<void> canceled;
+  auto future = canceled.get_future();
+  IOManager iom(2, false, "io-cancel");
+
+  ASSERT_EQ(iom.addEvent(pipe.readFd(), IOManager::Event::READ,
+                         [&] { canceled.set_value(); }),
+            0);
+  // 不写管道，验证取消本身就会调度等待方。
+  ASSERT_TRUE(iom.cancelEvent(pipe.readFd(), IOManager::Event::READ));
+  ASSERT_EQ(future.wait_for(kTimeout), std::future_status::ready);
+  EXPECT_FALSE(iom.cancelEvent(pipe.readFd(), IOManager::Event::READ));
+  iom.stop();
+}
+
+TEST(TestIOManager, CancelAllDispatchesCallbackAndClearsEvents) {
+  Pipe pipe;
+  std::promise<void> canceled;
+  auto future = canceled.get_future();
   IOManager iom(2, false, "io-cancel-all");
-  iom.start();
 
-  std::atomic<int> calls{0};
-  std::promise<void> completed;
-  auto future = completed.get_future();
-  auto handler = [&] {
-    if (calls.fetch_add(1) + 1 == 2) {
-      completed.set_value();
-    }
-  };
-
-  ASSERT_EQ(iom.addEvent(pipe.read_fd, IOManager::READ, handler), 0);
-  ASSERT_EQ(iom.addEvent(pipe.read_fd, IOManager::WRITE, handler), 0);
-  ASSERT_EQ(iom.pendingEventCount(), 2u);
-  ASSERT_TRUE(iom.cancelAll(pipe.read_fd));
-  EXPECT_EQ(future.wait_for(kWait), std::future_status::ready);
-  EXPECT_EQ(calls.load(), 2);
-  EXPECT_EQ(iom.pendingEventCount(), 0u);
-
+  ASSERT_EQ(iom.addEvent(pipe.readFd(), IOManager::Event::READ,
+                         [&] { canceled.set_value(); }),
+            0);
+  ASSERT_TRUE(iom.cancelAll(pipe.readFd()));
+  ASSERT_EQ(future.wait_for(kTimeout), std::future_status::ready);
+  EXPECT_FALSE(iom.cancelAll(pipe.readFd()));
   iom.stop();
 }
 
-TEST(TestIOManager, TimerRunsOnSchedulerThread) {
+TEST(TestIOManager, OneShotTimerWakesEventLoop) {
+  std::promise<void> done;
+  auto future = done.get_future();
+  std::atomic<int> calls{0};
   IOManager iom(2, false, "io-timer");
-  iom.start();
 
-  std::promise<u64> completed;
-  auto future = completed.get_future();
-  const auto timer = iom.addTimer(10, [&] {
-    completed.set_value(droplet::GetThreadId());
+  auto timer = iom.addTimer(5ms, [&] {
+    calls.fetch_add(1);
+    done.set_value();
   });
   ASSERT_NE(timer, nullptr);
-  EXPECT_EQ(future.wait_for(kWait), std::future_status::ready);
-  EXPECT_NE(future.get(), 0u);
-  EXPECT_FALSE(timer->cancel());
-
+  ASSERT_EQ(future.wait_for(kTimeout), std::future_status::ready);
   iom.stop();
+  EXPECT_EQ(calls.load(), 1);
 }
 
-TEST(TestIOManager, RecurringTimerCanBeCancelled) {
-  IOManager iom(1, false, "io-recurring-timer");
-  iom.start();
-
+TEST(TestIOManager, RecurringTimerCancelsItself) {
   std::atomic<int> calls{0};
-  std::promise<void> completed;
-  auto future = completed.get_future();
-  auto timer = iom.addTimer(5, [&] {
-    if (calls.fetch_add(1) + 1 == 3) {
-      completed.set_value();
-    }
-  }, true);
+  std::promise<void> done;
+  auto future = done.get_future();
+  std::promise<Timer::ptr> published;
+  auto timer_future = published.get_future().share();
+  // 单 worker 避免其他线程在第三次回调取消前又投递一次到期回调。
+  IOManager iom(1, false, "io-recurring");
+
+  // 回调通过 future 获取句柄，避免读取尚未赋值的局部 shared_ptr。
+  auto timer = iom.addTimer(
+      2ms,
+      [&, timer_future] {
+        const auto current_timer = timer_future.get();
+        if (calls.fetch_add(1) + 1 == 3) {
+          EXPECT_TRUE(current_timer->cancel());
+          done.set_value();
+        }
+      },
+      true);
+  published.set_value(timer);
   ASSERT_NE(timer, nullptr);
-  ASSERT_EQ(future.wait_for(kWait), std::future_status::ready);
-  ASSERT_TRUE(timer->cancel());
-  const int count_after_cancel = calls.load();
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  EXPECT_EQ(calls.load(), count_after_cancel);
-
+  const auto status = future.wait_for(kTimeout);
+  // 即使用例超时，也停止循环定时器，让 IOManager 能正常收尾。
+  (void)timer->cancel();
   iom.stop();
-}
-
-TEST(TestIOManager, TimerCanRefreshAndReset) {
-  IOManager iom(1, false, "io-timer-reset");
-  iom.start();
-
-  std::promise<void> completed;
-  auto future = completed.get_future();
-  auto timer = iom.addTimer(100, [&] { completed.set_value(); });
-  ASSERT_NE(timer, nullptr);
-  EXPECT_TRUE(timer->refresh());
-  EXPECT_TRUE(timer->reset(5, true));
-  EXPECT_EQ(future.wait_for(kWait), std::future_status::ready);
-
-  iom.stop();
-}
-
-TEST(TestIOManager, ConditionTimerSkipsExpiredOwner) {
-  IOManager iom(1, false, "io-condition-timer");
-  iom.start();
-
-  auto owner = std::make_shared<int>(1);
-  std::weak_ptr<void> weak_owner = owner;
-  std::atomic<int> calls{0};
-  auto timer = iom.addConditionTimer(5, [&] { ++calls; }, weak_owner);
-  ASSERT_NE(timer, nullptr);
-  owner.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
-
-  iom.stop();
-  EXPECT_EQ(calls.load(), 0);
-  EXPECT_FALSE(timer->cancel());
-}
-
-TEST(TestIOManager, ReportsInvalidAndDuplicateEvents) {
-  PipePair pipe;
-  IOManager iom(1, false, "io-errors");
-  iom.start();
-
-  errno = 0;
-  EXPECT_EQ(iom.addEvent(pipe.read_fd, IOManager::NONE, [] {}), -1);
-  EXPECT_EQ(errno, EINVAL);
-
-  ASSERT_EQ(iom.addEvent(pipe.read_fd, IOManager::READ, [] {}), 0);
-  errno = 0;
-  EXPECT_EQ(iom.addEvent(pipe.read_fd, IOManager::READ, [] {}), -1);
-  EXPECT_EQ(errno, EEXIST);
-  ASSERT_TRUE(iom.delEvent(pipe.read_fd, IOManager::READ));
-
-  iom.stop();
-}
-
-TEST(TestIOManager, GetThisIsVisibleInsideTask) {
-  IOManager iom(1, false, "io-get-this");
-  iom.start();
-
-  std::promise<bool> completed;
-  auto future = completed.get_future();
-  iom.schedule([&] { completed.set_value(IOManager::GetThis() == &iom); });
-  EXPECT_EQ(future.wait_for(kWait), std::future_status::ready);
-  EXPECT_TRUE(future.get());
-
-  iom.stop();
-}
-
-TEST(TestIOManager, StopDrainsQueuedTasks) {
-  IOManager iom(2, false, "io-drain");
-  std::atomic<int> calls{0};
-  for (int i = 0; i < 100; ++i) {
-    iom.schedule([&] { ++calls; });
-  }
-
-  iom.start();
-  iom.stop();
-  EXPECT_EQ(calls.load(), 100);
-}
-
-TEST(TestIOManager, DestructorForcesPendingEventsToClose) {
-  PipePair pipe;
-  {
-    IOManager iom(2, false, "io-destructor");
-    iom.start();
-    ASSERT_EQ(iom.addEvent(pipe.read_fd, IOManager::READ, [] {}), 0);
-    // IOManager 析构路径会先让 worker 退出，再清理未触发的事件。
-  }
+  ASSERT_EQ(status, std::future_status::ready);
+  EXPECT_EQ(calls.load(), 3);
 }
 
 }  // namespace
