@@ -1,9 +1,9 @@
-#include "droplet/socket/socket.h"
-#include <droplet/types.h>
-
-#include <droplet/socket/fd_manager.h>
+#include <droplet/hook/fd_manager.h>
 #include <droplet/hook/hook.h>
+#include <droplet/logger/log.h>
 #include <droplet/scheduler/iomanager.h>
+#include <droplet/socket/socket.h>
+#include <droplet/types.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -12,64 +12,67 @@
 
 #include <cerrno>
 #include <cstring>
-#include <iomanip>
 #include <sstream>
 #include <utility>
 
 namespace droplet {
 
-Socket::Ptr Socket::CreateTCP(Address::Ptr address) {
+namespace {
+const LoggerPtr g_logger = DROPLET_LOG_NAME("system");
+}  // namespace
+
+Socket::ptr Socket::CreateTCP(Address::ptr address) {
   if (!address) {
     return nullptr;
   }
   return std::make_shared<Socket>(address->getFamily(), TCP, 0);
 }
 
-Socket::Ptr Socket::CreateUDP(Address::Ptr address) {
+Socket::ptr Socket::CreateUDP(Address::ptr address) {
   if (!address) {
     return nullptr;
   }
-  auto socket = std::make_shared<Socket>(address->getFamily(), UDP, 0);
-  socket->newSock();
-  socket->connected_ = socket->isValid();
-  return socket;
+  auto sock = std::make_shared<Socket>(address->getFamily(), UDP, 0);
+  sock->newSock();
+  sock->connected_ = sock->isValid();
+  return sock;
 }
 
-Socket::Ptr Socket::CreateTCPSocket() {
+Socket::ptr Socket::CreateTCPSocket() {
   return std::make_shared<Socket>(IPv4, TCP, 0);
 }
 
-Socket::Ptr Socket::CreateUDPSocket() {
+Socket::ptr Socket::CreateUDPSocket() {
   return CreateUDP(std::make_shared<IPv4Address>());
 }
 
-Socket::Ptr Socket::CreateTCPSocket6() {
+Socket::ptr Socket::CreateTCPSocket6() {
   return std::make_shared<Socket>(IPv6, TCP, 0);
 }
 
-Socket::Ptr Socket::CreateUDPSocket6() {
+Socket::ptr Socket::CreateUDPSocket6() {
   return CreateUDP(std::make_shared<IPv6Address>());
 }
 
-Socket::Ptr Socket::CreateUnixTCPSocket() {
+Socket::ptr Socket::CreateUnixTCPSocket() {
   return std::make_shared<Socket>(UNIX, TCP, 0);
 }
 
-Socket::Ptr Socket::CreateUnixUDPSocket() {
-  return std::make_shared<Socket>(UNIX, UDP, 0);
+Socket::ptr Socket::CreateUnixUDPSocket() {
+  return CreateUDP(std::make_shared<UnixAddress>());
 }
 
-// bind或accept时才延时创建socket
+// TCP Socket 在 bind/connect 时延迟创建底层 fd，避免构造无用句柄。
 Socket::Socket(int family, int type, int protocol)
     : family_(family), type_(type), protocol_(protocol) {}
 
 Socket::~Socket() { (void)close(); }
 
-// 先去FdMgr的缓存查找，没有的时候才使用syscall获取
+// FOCUSPOINT: 超时优先从 FdManager 缓存读取，未纳管时再回退到 getsockopt 系统调用。
 i64 Socket::getSendTimeout() const {
-  if (auto context = FdMgr::GetInstance().get(socket_)) {
-    const u64 timeout = context->getTimeout(SO_SNDTIMEO);
-    return timeout == UINT64_MAX ? -1 : static_cast<i64>(timeout);
+  if (auto ctx = FdManager::GetInstance().get(socket_)) {
+    const u64 timeout = ctx->getTimeout(SO_SNDTIMEO);
+    return timeout == INVALID64 ? -1 : static_cast<i64>(timeout);
   }
   timeval value{};
   socklen_t length = sizeof(value);
@@ -93,9 +96,9 @@ void Socket::setSendTimeout(i64 milliseconds) {
 }
 
 i64 Socket::getRecvTimeout() const {
-  if (auto context = FdMgr::GetInstance().get(socket_)) {
-    const u64 timeout = context->getTimeout(SO_RCVTIMEO);
-    return timeout == UINT64_MAX ? -1 : static_cast<i64>(timeout);
+  if (auto ctx = FdManager::GetInstance().get(socket_)) {
+    const u64 timeout = ctx->getTimeout(SO_RCVTIMEO);
+    return timeout == INVALID64 ? -1 : static_cast<i64>(timeout);
   }
   timeval value{};
   socklen_t length = sizeof(value);
@@ -120,17 +123,17 @@ void Socket::setRecvTimeout(i64 milliseconds) {
 
 bool Socket::getOption(int level, int option, void* result,
                        socklen_t* length) const {
-  return socket_ != -1 && result && length &&
+  return socket_ != -1 && result != nullptr && length != nullptr &&
          ::getsockopt(socket_, level, option, result, length) == 0;
 }
 
 bool Socket::setOption(int level, int option, const void* result,
                        socklen_t length) {
-  return socket_ != -1 && result &&
+  return socket_ != -1 && result != nullptr &&
          ::setsockopt(socket_, level, option, result, length) == 0;
 }
 
-Socket::Ptr Socket::accept() {
+Socket::ptr Socket::accept() {
   if (socket_ == -1) {
     errno = EBADF;
     return nullptr;
@@ -148,7 +151,7 @@ Socket::Ptr Socket::accept() {
   return result;
 }
 
-bool Socket::bind(const Address::Ptr& address) {
+bool Socket::bind(const Address::ptr& address) {
   if (!address || address->getFamily() != family_) {
     errno = EAFNOSUPPORT;
     return false;
@@ -159,29 +162,30 @@ bool Socket::bind(const Address::Ptr& address) {
   if (socket_ == -1) {
     return false;
   }
+
   if (family_ == UNIX) {
-    const auto* unix_address =
-        dynamic_cast<const UnixAddress*>(address.get());
-    // Filesystem Unix sockets leave a stale pathname after the previous
-    // process exits.  Abstract-namespace sockets (sun_path[0] == '\0') do
-    // not have a filesystem entry and must not be unlinked.
-    if (unix_address) {
-      const auto* raw = reinterpret_cast<const sockaddr_un*>(
-          unix_address->getAddr());
+    // 清理上次进程遗留的文件系统 Unix 套接字路径；abstract namespace（首字节 '\0'）不对应文件，不可 unlink。
+    if (const auto* unix_address =
+            dynamic_cast<const UnixAddress*>(address.get())) {
+      const auto* raw =
+          reinterpret_cast<const sockaddr_un*>(unix_address->getAddr());
       if (raw->sun_path[0] != '\0') {
         (void)::unlink(raw->sun_path);
       }
     }
   }
-  if (socket_ == -1 || ::bind(socket_, address->getAddr(),
-                               address->getAddrLen()) != 0) {
+
+  if (::bind(socket_, address->getAddr(), address->getAddrLen()) != 0) {
+    LOG_ERROR << "bind(" << *address << ") failed: errno=" << errno << " ("
+              << std::strerror(errno) << ")";
     return false;
   }
+  local_address_.reset();
   local_address_ = getLocalAddress();
   return true;
 }
 
-bool Socket::connect(const Address::Ptr& address, u64 timeout_ms) {
+bool Socket::connect(const Address::ptr& address, u64 timeout_ms) {
   if (!address) {
     errno = EINVAL;
     return false;
@@ -197,12 +201,25 @@ bool Socket::connect(const Address::Ptr& address, u64 timeout_ms) {
   if (socket_ == -1) {
     return false;
   }
-  if (::connect_with_timeout(socket_, address->getAddr(), address->getAddrLen(),
-                             timeout_ms) != 0) {
+
+  const int rt =
+      timeout_ms == INVALID64
+          ? ::connect(socket_, address->getAddr(), address->getAddrLen())
+          : ::connect_with_timeout(socket_, address->getAddr(),
+                                   address->getAddrLen(), timeout_ms);
+  if (rt != 0) {
+    // 保存真实建连错误码，避免被 close() 覆盖 errno。
+    const int saved_errno = errno;
+    LOG_ERROR << "connect(" << *address << ") failed: errno=" << saved_errno
+              << " (" << std::strerror(saved_errno) << ")";
     (void)close();
+    errno = saved_errno;
     return false;
   }
+
   connected_ = true;
+  remote_address_.reset();
+  local_address_.reset();
   remote_address_ = getRemoteAddress();
   local_address_ = getLocalAddress();
   return true;
@@ -223,7 +240,12 @@ bool Socket::listen(int backlog) {
     errno = EBADF;
     return false;
   }
-  return ::listen(socket_, backlog) == 0;
+  if (::listen(socket_, backlog) != 0) {
+    LOG_ERROR << "listen(fd=" << socket_ << ") failed: errno=" << errno << " ("
+              << std::strerror(errno) << ")";
+    return false;
+  }
+  return true;
 }
 
 bool Socket::close() {
@@ -238,11 +260,15 @@ bool Socket::close() {
 }
 
 ssize_t Socket::send(const void* buffer, size_t length, int flags) {
-  return socket_ == -1 ? -1 : ::send(socket_, buffer, length, flags);
+  if (socket_ == -1) {
+    errno = EBADF;
+    return -1;
+  }
+  return ::send(socket_, buffer, length, flags);
 }
 
 ssize_t Socket::send(const iovec* buffers, size_t length, int flags) {
-  if (socket_ == -1 || !buffers) {
+  if (socket_ == -1 || buffers == nullptr) {
     errno = EBADF;
     return -1;
   }
@@ -253,7 +279,7 @@ ssize_t Socket::send(const iovec* buffers, size_t length, int flags) {
 }
 
 ssize_t Socket::sendTo(const void* buffer, size_t length,
-                       const Address::Ptr& to, int flags) {
+                       const Address::ptr& to, int flags) {
   if (socket_ == -1 || !to) {
     errno = EBADF;
     return -1;
@@ -263,8 +289,8 @@ ssize_t Socket::sendTo(const void* buffer, size_t length,
 }
 
 ssize_t Socket::sendTo(const iovec* buffers, size_t length,
-                       const Address::Ptr& to, int flags) {
-  if (socket_ == -1 || !buffers || !to) {
+                       const Address::ptr& to, int flags) {
+  if (socket_ == -1 || buffers == nullptr || !to) {
     errno = EBADF;
     return -1;
   }
@@ -277,11 +303,15 @@ ssize_t Socket::sendTo(const iovec* buffers, size_t length,
 }
 
 ssize_t Socket::recv(void* buffer, size_t length, int flags) {
-  return socket_ == -1 ? -1 : ::recv(socket_, buffer, length, flags);
+  if (socket_ == -1) {
+    errno = EBADF;
+    return -1;
+  }
+  return ::recv(socket_, buffer, length, flags);
 }
 
 ssize_t Socket::recv(iovec* buffers, size_t length, int flags) {
-  if (socket_ == -1 || !buffers) {
+  if (socket_ == -1 || buffers == nullptr) {
     errno = EBADF;
     return -1;
   }
@@ -291,7 +321,7 @@ ssize_t Socket::recv(iovec* buffers, size_t length, int flags) {
   return ::recvmsg(socket_, &message, flags);
 }
 
-ssize_t Socket::recvFrom(void* buffer, size_t length, Address::Ptr from,
+ssize_t Socket::recvFrom(void* buffer, size_t length, Address::ptr from,
                          int flags) {
   if (socket_ == -1 || !from) {
     errno = EBADF;
@@ -302,9 +332,9 @@ ssize_t Socket::recvFrom(void* buffer, size_t length, Address::Ptr from,
                     &address_length);
 }
 
-ssize_t Socket::recvFrom(iovec* buffers, size_t length, Address::Ptr from,
+ssize_t Socket::recvFrom(iovec* buffers, size_t length, Address::ptr from,
                          int flags) {
-  if (socket_ == -1 || !buffers || !from) {
+  if (socket_ == -1 || buffers == nullptr || !from) {
     errno = EBADF;
     return -1;
   }
@@ -316,7 +346,7 @@ ssize_t Socket::recvFrom(iovec* buffers, size_t length, Address::Ptr from,
   return ::recvmsg(socket_, &message, flags);
 }
 
-Address::Ptr Socket::getRemoteAddress() {
+Address::ptr Socket::getRemoteAddress() {
   if (remote_address_) {
     return remote_address_;
   }
@@ -329,12 +359,12 @@ Address::Ptr Socket::getRemoteAddress() {
       0) {
     return std::make_shared<UnknownAddress>(family_);
   }
-  remote_address_ = Address::Create(reinterpret_cast<sockaddr*>(&address),
-                                    length);
+  remote_address_ =
+      Address::Create(reinterpret_cast<sockaddr*>(&address), length);
   return remote_address_;
 }
 
-Address::Ptr Socket::getLocalAddress() {
+Address::ptr Socket::getLocalAddress() {
   if (local_address_) {
     return local_address_;
   }
@@ -347,8 +377,8 @@ Address::Ptr Socket::getLocalAddress() {
       0) {
     return std::make_shared<UnknownAddress>(family_);
   }
-  local_address_ = Address::Create(reinterpret_cast<sockaddr*>(&address),
-                                   length);
+  local_address_ =
+      Address::Create(reinterpret_cast<sockaddr*>(&address), length);
   return local_address_;
 }
 
@@ -363,8 +393,7 @@ int Socket::getError() const {
 
 std::ostream& Socket::dump(std::ostream& os) const {
   os << "[Socket fd=" << socket_ << " connected=" << connected_
-     << " family=" << family_ << " type=" << type_
-     << " protocol=" << protocol_;
+     << " family=" << family_ << " type=" << type_ << " protocol=" << protocol_;
   if (local_address_) {
     os << " local=" << *local_address_;
   }
@@ -380,23 +409,43 @@ std::string Socket::toString() const {
   return stream.str();
 }
 
+// FOCUSPOINT: 取消事件时同步推进 FdCtx 取消版本号并跨全部 IOManager 取消，
+// 使任意线程（包括非 IOManager 线程）调用 cancelRead/Write/All 均能可靠唤醒阻塞协程。
 bool Socket::cancelRead() {
-  auto* iom = IOManager::GetThis();
-  return iom && iom->cancelEvent(socket_, IOManager::READ);
+  if (socket_ == -1) {
+    return false;
+  }
+  if (auto ctx = FdManager::GetInstance().get(socket_)) {
+    ctx->cancelWait(true);
+  }
+  return IOManager::CancelEventAcrossManagers(socket_, IOManager::Event::READ);
 }
 
 bool Socket::cancelWrite() {
-  auto* iom = IOManager::GetThis();
-  return iom && iom->cancelEvent(socket_, IOManager::WRITE);
+  if (socket_ == -1) {
+    return false;
+  }
+  if (auto ctx = FdManager::GetInstance().get(socket_)) {
+    ctx->cancelWait(false);
+  }
+  return IOManager::CancelEventAcrossManagers(socket_, IOManager::Event::WRITE);
 }
 
 bool Socket::cancelAccept() { return cancelRead(); }
 
 bool Socket::cancelAll() {
-  auto* iom = IOManager::GetThis();
-  return iom && iom->cancelAll(socket_);
+  if (socket_ == -1) {
+    return false;
+  }
+  if (auto ctx = FdManager::GetInstance().get(socket_)) {
+    ctx->cancelWait(true);
+    ctx->cancelWait(false);
+  }
+  return IOManager::CancelFdAcrossManagers(socket_);
 }
 
+// FOCUSPOINT: 默认开启 SO_REUSEADDR；对 TCP 默认开启 TCP_NODELAY（禁用 Nagle），
+// 降低小包与 SSE 流式转发延迟。
 void Socket::initSock() {
   int value = 1;
   (void)setOption(SOL_SOCKET, SO_REUSEADDR, value);
@@ -412,6 +461,10 @@ void Socket::newSock() {
   socket_ = ::socket(family_, type_, protocol_);
   if (socket_ != -1) {
     initSock();
+  } else {
+    LOG_ERROR << "socket(family=" << family_ << ", type=" << type_
+              << ", protocol=" << protocol_ << ") failed: errno=" << errno
+              << " (" << std::strerror(errno) << ")";
   }
 }
 
@@ -421,10 +474,12 @@ bool Socket::init(int socket) {
   }
   socket_ = socket;
   connected_ = true;
-  if (isHookEnabled()) {
-    (void)FdMgr::GetInstance().get(socket_, true);
+  if (IsHookEnable()) {
+    (void)FdManager::GetInstance().get(socket_, true);
   }
   initSock();
+  local_address_.reset();
+  remote_address_.reset();
   local_address_ = getLocalAddress();
   remote_address_ = getRemoteAddress();
   return true;

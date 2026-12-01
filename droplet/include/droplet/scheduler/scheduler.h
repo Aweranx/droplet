@@ -83,6 +83,9 @@ class DROPLET_API Scheduler : public Noncopyable {
 
   virtual void idle();
 
+  virtual void onRunEnter() noexcept {}
+  virtual void onRunExit() noexcept {}
+
   void setThis() noexcept;
 
   [[nodiscard]] bool hasIdleThreads() const noexcept {

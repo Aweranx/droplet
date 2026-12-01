@@ -1,3 +1,4 @@
+#include <droplet/hook/hook.h>
 #include <droplet/logger/log.h>
 #include <droplet/macros.h>
 #include <droplet/scheduler/iomanager.h>
@@ -16,6 +17,7 @@ namespace droplet {
 
 namespace {
 const LoggerPtr g_logger = DROPLET_LOG_NAME("system");
+thread_local bool t_prevHookEnable = false;
 constexpr int MAX_EPOLL_TIMEOUT_MS = 3000;
 constexpr std::size_t MAX_EPOLL_EVENTS = 256;
 constexpr u64 WAKE_TOKEN = MAX_U64;
@@ -555,6 +557,15 @@ void IOManager::idle() {
 }
 
 void IOManager::onTimerInsertedAtFront() { tickle(); }
+
+void IOManager::onRunEnter() noexcept {
+  t_prevHookEnable = IsHookEnable();
+  SetHookEnable(true);
+}
+
+void IOManager::onRunExit() noexcept {
+  SetHookEnable(t_prevHookEnable);
+}
 
 IOManager::~IOManager() {
   std::unordered_map<u64, std::function<void()>> cancellations;

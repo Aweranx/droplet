@@ -38,6 +38,8 @@ class DROPLET_API IOManager : public Scheduler, public TimerManager {
   void tickle() override;
   [[nodiscard]] bool canStop() override;
   void idle() override;
+  void onRunEnter() noexcept override;
+  void onRunExit() noexcept override;
   void onTimerInsertedAtFront() override;
   [[nodiscard]] bool canStop(u64& timeout);
 

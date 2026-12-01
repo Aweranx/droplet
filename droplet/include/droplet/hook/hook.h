@@ -1,86 +1,100 @@
 #pragma once
 
-#include <droplet/types.h>
-
 #include <droplet/export.h>
-
-#include <cstddef>
-#include <cstdint>
-#include <ctime>
-
+#include <droplet/types.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+
 namespace droplet {
 
-/// 当前线程是否启用阻塞 I/O 到 Fiber 的自动转换。
-[[nodiscard]] DROPLET_API bool isHookEnabled() noexcept;
-/// 设置当前线程的 hook 开关；Scheduler worker 默认会打开它。
-DROPLET_API void setHookEnabled(bool enabled) noexcept;
+[[nodiscard]] DROPLET_API bool IsHookEnable() noexcept;
 
-// Sylar 风格的兼容命名。
-[[nodiscard]] inline bool is_hook_enable() noexcept {
-  return isHookEnabled();
-}
-inline void set_hook_enable(bool enabled) noexcept { setHookEnabled(enabled); }
+DROPLET_API void SetHookEnable(bool enabled) noexcept;
 
 }  // namespace droplet
 
 extern "C" {
 
 using sleep_fun = unsigned int (*)(unsigned int);
+extern DROPLET_API sleep_fun sleep_f;
+
 using usleep_fun = int (*)(useconds_t);
-using nanosleep_fun = int (*)(const timespec*, timespec*);
+extern DROPLET_API usleep_fun usleep_f;
+
+using nanosleep_fun = int (*)(const struct timespec*, struct timespec*);
+extern DROPLET_API nanosleep_fun nanosleep_f;
+
 using socket_fun = int (*)(int, int, int);
+extern DROPLET_API socket_fun socket_f;
+
 using socketpair_fun = int (*)(int, int, int, int[2]);
-using connect_fun = int (*)(int, const sockaddr*, socklen_t);
-using accept_fun = int (*)(int, sockaddr*, socklen_t*);
-using accept4_fun = int (*)(int, sockaddr*, socklen_t*, int);
+extern DROPLET_API socketpair_fun socketpair_f;
+
+using connect_fun = int (*)(int, const struct sockaddr*, socklen_t);
+extern DROPLET_API connect_fun connect_f;
+
+using accept_fun = int (*)(int, struct sockaddr*, socklen_t*);
+extern DROPLET_API accept_fun accept_f;
+
 using read_fun = ssize_t (*)(int, void*, size_t);
-using readv_fun = ssize_t (*)(int, const iovec*, int);
+extern DROPLET_API read_fun read_f;
+
+using readv_fun = ssize_t (*)(int, const struct iovec*, int);
+extern DROPLET_API readv_fun readv_f;
+
 using recv_fun = ssize_t (*)(int, void*, size_t, int);
-using recvfrom_fun = ssize_t (*)(int, void*, size_t, int, sockaddr*, socklen_t*);
-using recvmsg_fun = ssize_t (*)(int, msghdr*, int);
+extern DROPLET_API recv_fun recv_f;
+
+using recvfrom_fun = ssize_t (*)(int, void*, size_t, int, struct sockaddr*,
+                                 socklen_t*);
+extern DROPLET_API recvfrom_fun recvfrom_f;
+
+using recvmsg_fun = ssize_t (*)(int, struct msghdr*, int);
+extern DROPLET_API recvmsg_fun recvmsg_f;
+
+using recvmmsg_fun = int (*)(int, struct mmsghdr*, unsigned int, int,
+                             struct timespec*);
+extern DROPLET_API recvmmsg_fun recvmmsg_f;
+
 using write_fun = ssize_t (*)(int, const void*, size_t);
-using writev_fun = ssize_t (*)(int, const iovec*, int);
+extern DROPLET_API write_fun write_f;
+
+using writev_fun = ssize_t (*)(int, const struct iovec*, int);
+extern DROPLET_API writev_fun writev_f;
+
 using send_fun = ssize_t (*)(int, const void*, size_t, int);
-using sendto_fun = ssize_t (*)(int, const void*, size_t, int, const sockaddr*,
-                               socklen_t);
-using sendmsg_fun = ssize_t (*)(int, const msghdr*, int);
+extern DROPLET_API send_fun send_f;
+
+using sendto_fun = ssize_t (*)(int, const void*, size_t, int,
+                               const struct sockaddr*, socklen_t);
+extern DROPLET_API sendto_fun sendto_f;
+
+using sendmsg_fun = ssize_t (*)(int, const struct msghdr*, int);
+extern DROPLET_API sendmsg_fun sendmsg_f;
+
 using close_fun = int (*)(int);
+extern DROPLET_API close_fun close_f;
+
 using fcntl_fun = int (*)(int, int, ...);
+extern DROPLET_API fcntl_fun fcntl_f;
+
 using ioctl_fun = int (*)(int, unsigned long, ...);
+extern DROPLET_API ioctl_fun ioctl_f;
+
 using getsockopt_fun = int (*)(int, int, int, void*, socklen_t*);
+extern DROPLET_API getsockopt_fun getsockopt_f;
+
 using setsockopt_fun = int (*)(int, int, int, const void*, socklen_t);
+extern DROPLET_API setsockopt_fun setsockopt_f;
 
-extern sleep_fun sleep_f;
-extern usleep_fun usleep_f;
-extern nanosleep_fun nanosleep_f;
-extern socket_fun socket_f;
-extern socketpair_fun socketpair_f;
-extern connect_fun connect_f;
-extern accept_fun accept_f;
-extern accept4_fun accept4_f;
-extern read_fun read_f;
-extern readv_fun readv_f;
-extern recv_fun recv_f;
-extern recvfrom_fun recvfrom_f;
-extern recvmsg_fun recvmsg_f;
-extern write_fun write_f;
-extern writev_fun writev_f;
-extern send_fun send_f;
-extern sendto_fun sendto_f;
-extern sendmsg_fun sendmsg_f;
-extern close_fun close_f;
-extern fcntl_fun fcntl_f;
-extern ioctl_fun ioctl_f;
-extern getsockopt_fun getsockopt_f;
-extern setsockopt_fun setsockopt_f;
-
-int connect_with_timeout(int fd, const sockaddr* address, socklen_t length,
-                         u64 timeout_ms);
+DROPLET_API int connect_with_timeout(int fd, const struct sockaddr* address,
+                                     socklen_t address_length, u64 timeout_ms);
 
 }  // extern "C"

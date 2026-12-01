@@ -186,6 +186,11 @@ void Scheduler::run() {
   Fiber* const previous_scheduler_fiber = t_schedulerFiber;
 
   setThis();
+  onRunEnter();
+  struct RunExitGuard {
+    Scheduler* self;
+    ~RunExitGuard() noexcept { self->onRunExit(); }
+  } run_exit_guard{this};
 
   // worker线程在这里的Fiber::Current()是nullptr
   t_schedulerFiber = Fiber::Current();

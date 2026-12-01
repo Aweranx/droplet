@@ -1,7 +1,7 @@
 #include "droplet/socket/address.h"
-#include <droplet/types.h>
 
 #include <arpa/inet.h>
+#include <droplet/types.h>
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -64,7 +64,7 @@ u32 CountMaskBits(const u8* data, size_t length) noexcept {
 
 }  // namespace
 
-Address::Ptr Address::Create(const sockaddr* address, socklen_t length) {
+Address::ptr Address::Create(const sockaddr* address, socklen_t length) {
   if (!address || length < sizeof(sa_family_t)) {
     return nullptr;
   }
@@ -82,20 +82,18 @@ Address::Ptr Address::Create(const sockaddr* address, socklen_t length) {
             *reinterpret_cast<const sockaddr_in6*>(address));
       }
       break;
-    case AF_UNIX:
-      {
-        sockaddr_un value{};
-        std::memcpy(&value, address,
-                    std::min<socklen_t>(length, sizeof(value)));
-        return std::make_shared<UnixAddress>(value, length);
-      }
+    case AF_UNIX: {
+      sockaddr_un value{};
+      std::memcpy(&value, address, std::min<socklen_t>(length, sizeof(value)));
+      return std::make_shared<UnixAddress>(value, length);
+    }
     default:
       break;
   }
   return std::make_shared<UnknownAddress>(*address, length);
 }
 
-bool Address::Lookup(std::vector<Ptr>& result, const std::string& host,
+bool Address::Lookup(std::vector<ptr>& result, const std::string& host,
                      int family, int type, int protocol) {
   auto [node, service] = SplitHostService(host);
   addrinfo hints{};
@@ -116,8 +114,8 @@ bool Address::Lookup(std::vector<Ptr>& result, const std::string& host,
 
   for (addrinfo* it = results; it; it = it->ai_next) {
     if (it->ai_addr && it->ai_addrlen > 0) {
-      if (auto address = Create(it->ai_addr,
-                                static_cast<socklen_t>(it->ai_addrlen))) {
+      if (auto address =
+              Create(it->ai_addr, static_cast<socklen_t>(it->ai_addrlen))) {
         result.push_back(std::move(address));
       }
     }
@@ -126,17 +124,17 @@ bool Address::Lookup(std::vector<Ptr>& result, const std::string& host,
   return !result.empty();
 }
 
-Address::Ptr Address::LookupAny(const std::string& host, int family, int type,
+Address::ptr Address::LookupAny(const std::string& host, int family, int type,
                                 int protocol) {
-  std::vector<Ptr> result;
+  std::vector<ptr> result;
   return Lookup(result, host, family, type, protocol) ? result.front()
-                                                       : nullptr;
+                                                      : nullptr;
 }
 
 std::shared_ptr<IPAddress> Address::LookupAnyIPAddress(const std::string& host,
                                                        int family, int type,
                                                        int protocol) {
-  std::vector<Ptr> result;
+  std::vector<ptr> result;
   if (!Lookup(result, host, family, type, protocol)) {
     return nullptr;
   }
@@ -149,7 +147,7 @@ std::shared_ptr<IPAddress> Address::LookupAnyIPAddress(const std::string& host,
 }
 
 bool Address::GetInterfaceAddresses(
-    std::multimap<std::string, std::pair<Ptr, u32>>& result, int family) {
+    std::multimap<std::string, std::pair<ptr, u32>>& result, int family) {
   ifaddrs* interfaces = nullptr;
   if (::getifaddrs(&interfaces) != 0) {
     return false;
@@ -168,8 +166,8 @@ bool Address::GetInterfaceAddresses(
     if (actual_family == AF_INET) {
       length = sizeof(sockaddr_in);
       const auto* mask = reinterpret_cast<const sockaddr_in*>(it->ifa_netmask);
-      prefix = CountMaskBits(
-          reinterpret_cast<const u8*>(&mask->sin_addr.s_addr), 4);
+      prefix =
+          CountMaskBits(reinterpret_cast<const u8*>(&mask->sin_addr.s_addr), 4);
     } else if (actual_family == AF_INET6) {
       length = sizeof(sockaddr_in6);
       const auto* mask = reinterpret_cast<const sockaddr_in6*>(it->ifa_netmask);
@@ -186,10 +184,9 @@ bool Address::GetInterfaceAddresses(
   return true;
 }
 
-bool Address::GetInterfaceAddresses(
-    std::vector<std::pair<Ptr, u32>>& result, const std::string& iface,
-    int family) {
-  std::multimap<std::string, std::pair<Ptr, u32>> all;
+bool Address::GetInterfaceAddresses(std::vector<std::pair<ptr, u32>>& result,
+                                    const std::string& iface, int family) {
+  std::multimap<std::string, std::pair<ptr, u32>> all;
   if (!GetInterfaceAddresses(all, family)) {
     return false;
   }
@@ -227,7 +224,7 @@ std::ostream& operator<<(std::ostream& os, const Address& address) {
   return address.insert(os);
 }
 
-IPAddress::Ptr IPAddress::Create(const char* address, u16 port) {
+IPAddress::ptr IPAddress::Create(const char* address, u16 port) {
   if (!address) {
     return nullptr;
   }
@@ -237,7 +234,7 @@ IPAddress::Ptr IPAddress::Create(const char* address, u16 port) {
   return IPv6Address::Create(address, port);
 }
 
-IPv4Address::Ptr IPv4Address::Create(const char* address, u16 port) {
+IPv4Address::ptr IPv4Address::Create(const char* address, u16 port) {
   sockaddr_in value{};
   value.sin_family = AF_INET;
   value.sin_port = htons(port);
@@ -266,9 +263,7 @@ sockaddr* IPv4Address::getAddr() noexcept {
   return reinterpret_cast<sockaddr*>(&address_);
 }
 
-socklen_t IPv4Address::getAddrLen() const noexcept {
-  return sizeof(address_);
-}
+socklen_t IPv4Address::getAddrLen() const noexcept { return sizeof(address_); }
 
 std::ostream& IPv4Address::insert(std::ostream& os) const {
   char buffer[INET_ADDRSTRLEN]{};
@@ -278,50 +273,42 @@ std::ostream& IPv4Address::insert(std::ostream& os) const {
   return os << buffer << ':' << ntohs(address_.sin_port);
 }
 
-IPAddress::Ptr IPv4Address::broadcastAddress(u32 prefix_length) const {
+IPAddress::ptr IPv4Address::broadcastAddress(u32 prefix_length) const {
   if (prefix_length > 32) {
     return nullptr;
   }
-  const u32 mask = prefix_length == 0
-                            ? 0
-                            : 0xffffffffu << (32 - prefix_length);
+  const u32 mask = prefix_length == 0 ? 0 : 0xffffffffu << (32 - prefix_length);
   const u32 host = ntohl(address_.sin_addr.s_addr);
   return std::make_shared<IPv4Address>(host | ~mask, getPort());
 }
 
-IPAddress::Ptr IPv4Address::networkAddress(u32 prefix_length) const {
+IPAddress::ptr IPv4Address::networkAddress(u32 prefix_length) const {
   if (prefix_length > 32) {
     return nullptr;
   }
-  const u32 mask = prefix_length == 0
-                            ? 0
-                            : 0xffffffffu << (32 - prefix_length);
+  const u32 mask = prefix_length == 0 ? 0 : 0xffffffffu << (32 - prefix_length);
   const u32 host = ntohl(address_.sin_addr.s_addr);
   return std::make_shared<IPv4Address>(host & mask, getPort());
 }
 
-IPAddress::Ptr IPv4Address::subnetMask(u32 prefix_length) const {
+IPAddress::ptr IPv4Address::subnetMask(u32 prefix_length) const {
   if (prefix_length > 32) {
     return nullptr;
   }
-  const u32 mask = prefix_length == 0
-                            ? 0
-                            : 0xffffffffu << (32 - prefix_length);
+  const u32 mask = prefix_length == 0 ? 0 : 0xffffffffu << (32 - prefix_length);
   sockaddr_in result{};
   result.sin_family = AF_INET;
   result.sin_addr.s_addr = htonl(mask);
   return std::make_shared<IPv4Address>(result);
 }
 
-u32 IPv4Address::getPort() const noexcept {
-  return ntohs(address_.sin_port);
-}
+u32 IPv4Address::getPort() const noexcept { return ntohs(address_.sin_port); }
 
 void IPv4Address::setPort(u16 port) noexcept {
   address_.sin_port = htons(port);
 }
 
-IPv6Address::Ptr IPv6Address::Create(const char* address, u16 port) {
+IPv6Address::ptr IPv6Address::Create(const char* address, u16 port) {
   sockaddr_in6 value{};
   value.sin6_family = AF_INET6;
   value.sin6_port = htons(port);
@@ -338,8 +325,7 @@ IPv6Address::IPv6Address() : IPAddress(AF_INET6) {
 IPv6Address::IPv6Address(const sockaddr_in6& address)
     : IPAddress(AF_INET6), address_(address) {}
 
-IPv6Address::IPv6Address(const u8 address[16], u16 port)
-    : IPAddress(AF_INET6) {
+IPv6Address::IPv6Address(const u8 address[16], u16 port) : IPAddress(AF_INET6) {
   address_.sin6_family = AF_INET6;
   address_.sin6_port = htons(port);
   std::memcpy(address_.sin6_addr.s6_addr, address, 16);
@@ -353,9 +339,7 @@ sockaddr* IPv6Address::getAddr() noexcept {
   return reinterpret_cast<sockaddr*>(&address_);
 }
 
-socklen_t IPv6Address::getAddrLen() const noexcept {
-  return sizeof(address_);
-}
+socklen_t IPv6Address::getAddrLen() const noexcept { return sizeof(address_); }
 
 std::ostream& IPv6Address::insert(std::ostream& os) const {
   char buffer[INET6_ADDRSTRLEN]{};
@@ -365,7 +349,7 @@ std::ostream& IPv6Address::insert(std::ostream& os) const {
   return os << '[' << buffer << ']' << ':' << ntohs(address_.sin6_port);
 }
 
-IPAddress::Ptr IPv6Address::broadcastAddress(u32 prefix_length) const {
+IPAddress::ptr IPv6Address::broadcastAddress(u32 prefix_length) const {
   if (prefix_length > 128) {
     return nullptr;
   }
@@ -386,7 +370,7 @@ IPAddress::Ptr IPv6Address::broadcastAddress(u32 prefix_length) const {
   return std::make_shared<IPv6Address>(result);
 }
 
-IPAddress::Ptr IPv6Address::networkAddress(u32 prefix_length) const {
+IPAddress::ptr IPv6Address::networkAddress(u32 prefix_length) const {
   if (prefix_length > 128) {
     return nullptr;
   }
@@ -407,7 +391,7 @@ IPAddress::Ptr IPv6Address::networkAddress(u32 prefix_length) const {
   return std::make_shared<IPv6Address>(result);
 }
 
-IPAddress::Ptr IPv6Address::subnetMask(u32 prefix_length) const {
+IPAddress::ptr IPv6Address::subnetMask(u32 prefix_length) const {
   if (prefix_length > 128) {
     return nullptr;
   }
@@ -423,9 +407,7 @@ IPAddress::Ptr IPv6Address::subnetMask(u32 prefix_length) const {
   return std::make_shared<IPv6Address>(mask.data(), 0);
 }
 
-u32 IPv6Address::getPort() const noexcept {
-  return ntohs(address_.sin6_port);
-}
+u32 IPv6Address::getPort() const noexcept { return ntohs(address_.sin6_port); }
 
 void IPv6Address::setPort(u16 port) noexcept {
   address_.sin6_port = htons(port);
@@ -448,8 +430,8 @@ UnixAddress::UnixAddress(std::string path) : Address(AF_UNIX), path_(path) {
   std::memcpy(address_.sun_path, path_.data(), path_.size());
   if (abstract) {
     // Linux abstract namespace 不包含末尾的 NUL。
-    length_ = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
-                                     path_.size());
+    length_ =
+        static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path_.size());
   } else {
     address_.sun_path[path_.size()] = '\0';
     length_ = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
@@ -458,7 +440,8 @@ UnixAddress::UnixAddress(std::string path) : Address(AF_UNIX), path_(path) {
 }
 
 UnixAddress::UnixAddress(const sockaddr_un& address, socklen_t length)
-    : Address(AF_UNIX), address_(address),
+    : Address(AF_UNIX),
+      address_(address),
       length_(std::min<socklen_t>(length, sizeof(address_))) {
   const size_t offset = offsetof(sockaddr_un, sun_path);
   const size_t available = length_ > offset ? length_ - offset : 0;
@@ -488,8 +471,8 @@ std::ostream& UnixAddress::insert(std::ostream& os) const {
 }
 
 UnknownAddress::UnknownAddress(const sockaddr& address, socklen_t length)
-    : Address(address.sa_family), length_(std::min<socklen_t>(
-                                   length, sizeof(address_))) {
+    : Address(address.sa_family),
+      length_(std::min<socklen_t>(length, sizeof(address_))) {
   std::memcpy(&address_, &address, length_);
 }
 

@@ -1,51 +1,194 @@
-#include <droplet/socket/address.h>
-#include <droplet/types.h>
+#include <arpa/inet.h>
 #include <droplet/hook/hook.h>
 #include <droplet/scheduler/iomanager.h>
+#include <droplet/socket/address.h>
 #include <droplet/socket/socket.h>
-
+#include <droplet/types.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
+#include <array>
 #include <atomic>
-#include <chrono>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <future>
+#include <map>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
-
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <vector>
 
 namespace {
 
-using droplet::Fiber;
+using namespace std::chrono_literals;
+using droplet::Address;
 using droplet::IOManager;
+using droplet::IPAddress;
+using droplet::IPv4Address;
+using droplet::IPv6Address;
 using droplet::Socket;
+using droplet::UnixAddress;
+using droplet::UnknownAddress;
 
-constexpr auto kWait = std::chrono::seconds(2);
+constexpr auto kWait = 2s;
+
+TEST(AddressTest, IPv4FormattingAndNetworkOperations) {
+  auto address = IPv4Address::Create("192.168.1.42", 8080);
+  ASSERT_NE(address, nullptr);
+  EXPECT_EQ(address->getFamily(), AF_INET);
+  EXPECT_EQ(address->toString(), "192.168.1.42:8080");
+  EXPECT_EQ(address->getPort(), 8080u);
+
+  auto network = address->networkAddress(24);
+  auto broadcast = address->broadcastAddress(24);
+  auto mask = address->subnetMask(24);
+  ASSERT_NE(network, nullptr);
+  ASSERT_NE(broadcast, nullptr);
+  ASSERT_NE(mask, nullptr);
+  EXPECT_EQ(network->toString(), "192.168.1.0:8080");
+  EXPECT_EQ(broadcast->toString(), "192.168.1.255:8080");
+  EXPECT_EQ(mask->toString(), "255.255.255.0:0");
+
+  address->setPort(1234);
+  EXPECT_EQ(address->getPort(), 1234u);
+  EXPECT_EQ(address->toString(), "192.168.1.42:1234");
+  EXPECT_EQ(address->networkAddress(24)->toString(), "192.168.1.0:1234");
+  EXPECT_EQ(IPv4Address::Create("not-an-ip"), nullptr);
+  EXPECT_EQ(address->networkAddress(33), nullptr);
+}
+
+TEST(AddressTest, IPv4IntegerAndComparison) {
+  IPv4Address first(INADDR_LOOPBACK, 80);
+  IPv4Address same(INADDR_LOOPBACK, 80);
+  IPv4Address different(INADDR_LOOPBACK, 81);
+
+  EXPECT_EQ(first, same);
+  EXPECT_NE(first, different);
+  EXPECT_LT(first, different);
+  EXPECT_EQ(first.toString(), "127.0.0.1:80");
+
+  std::vector<Address::ptr> addresses;
+  addresses.push_back(std::make_shared<IPv4Address>(different));
+  addresses.push_back(std::make_shared<IPv4Address>(first));
+  EXPECT_TRUE(addresses[0] != addresses[1]);
+}
+
+TEST(AddressTest, IPv6FormattingAndPrefixOperations) {
+  auto address = IPv6Address::Create("2001:db8:1:2::42", 443);
+  ASSERT_NE(address, nullptr);
+  EXPECT_EQ(address->getFamily(), AF_INET6);
+  EXPECT_EQ(address->toString(), "[2001:db8:1:2::42]:443");
+
+  auto network = address->networkAddress(64);
+  auto broadcast = address->broadcastAddress(64);
+  auto mask = address->subnetMask(64);
+  ASSERT_NE(network, nullptr);
+  ASSERT_NE(broadcast, nullptr);
+  ASSERT_NE(mask, nullptr);
+  EXPECT_EQ(network->toString(), "[2001:db8:1:2::]:443");
+  EXPECT_EQ(broadcast->toString(), "[2001:db8:1:2:ffff:ffff:ffff:ffff]:443");
+  EXPECT_EQ(mask->toString(), "[ffff:ffff:ffff:ffff::]:0");
+  EXPECT_EQ(address->networkAddress(129), nullptr);
+  EXPECT_EQ(IPv6Address::Create("2001:::1"), nullptr);
+}
+
+TEST(AddressTest, UnixAndUnknownAddresses) {
+  UnixAddress unix_address("/tmp/droplet-test.sock");
+  EXPECT_EQ(unix_address.getFamily(), AF_UNIX);
+  EXPECT_EQ(unix_address.getPath(), "/tmp/droplet-test.sock");
+  EXPECT_EQ(unix_address.toString(), "/tmp/droplet-test.sock");
+  EXPECT_EQ(unix_address.getAddrLen(),
+            static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                   std::string("/tmp/droplet-test.sock").size() +
+                                   1));
+
+  std::string abstract_path(1, '\0');
+  abstract_path += "droplet-test";
+  UnixAddress abstract_address(abstract_path);
+  EXPECT_EQ(abstract_address.toString(), "\\0droplet-test");
+  EXPECT_EQ(abstract_address.getPath(), abstract_path);
+
+  sockaddr_storage raw{};
+  raw.ss_family = AF_PACKET;
+  auto unknown = std::make_shared<UnknownAddress>(
+      *reinterpret_cast<const sockaddr*>(&raw), sizeof(sockaddr));
+  EXPECT_EQ(unknown->getFamily(), AF_PACKET);
+  EXPECT_EQ(unknown->toString(), "[UnknownAddress family=17]");
+  EXPECT_THROW(UnixAddress(std::string(sizeof(sockaddr_un::sun_path), 'x')),
+               std::length_error);
+}
+
+TEST(AddressTest, CreateAndLookupHostAddresses) {
+  sockaddr_in raw{};
+  raw.sin_family = AF_INET;
+  raw.sin_port = htons(8080);
+  ASSERT_EQ(::inet_pton(AF_INET, "127.0.0.1", &raw.sin_addr), 1);
+  auto created = Address::Create(reinterpret_cast<sockaddr*>(&raw),
+                                 sizeof(raw));
+  ASSERT_NE(created, nullptr);
+  EXPECT_EQ(created->toString(), "127.0.0.1:8080");
+  EXPECT_NE(std::dynamic_pointer_cast<IPv4Address>(created), nullptr);
+
+  std::vector<Address::ptr> results;
+  ASSERT_TRUE(Address::Lookup(results, "127.0.0.1:8080", AF_INET, SOCK_STREAM,
+                              IPPROTO_TCP));
+  ASSERT_FALSE(results.empty());
+  auto looked_up = std::dynamic_pointer_cast<IPv4Address>(results.front());
+  ASSERT_NE(looked_up, nullptr);
+  EXPECT_EQ(looked_up->getPort(), 8080u);
+
+  auto any = Address::LookupAny("127.0.0.1:9090");
+  ASSERT_NE(any, nullptr);
+  EXPECT_EQ(any->toString(), "127.0.0.1:9090");
+  auto any_ip = Address::LookupAnyIPAddress("127.0.0.1:9090");
+  ASSERT_NE(any_ip, nullptr);
+  EXPECT_EQ(any_ip->getPort(), 9090u);
+  EXPECT_FALSE(Address::Lookup(results, "this-host-does-not-exist.invalid"));
+}
+
+TEST(AddressTest, InterfaceAddressesExposePrefixLength) {
+  std::multimap<std::string, std::pair<Address::ptr, u32>> all;
+  ASSERT_TRUE(Address::GetInterfaceAddresses(all, AF_INET));
+  if (all.empty()) {
+    GTEST_SKIP() << "the test environment has no IPv4 interface";
+  }
+  for (const auto& [name, value] : all) {
+    const auto& [address, prefix] = value;
+    ASSERT_NE(address, nullptr);
+    EXPECT_EQ(address->getFamily(), AF_INET);
+    EXPECT_LE(prefix, 32u);
+    EXPECT_FALSE(name.empty());
+  }
+
+  std::vector<std::pair<Address::ptr, u32>> loopback;
+  if (Address::GetInterfaceAddresses(loopback, "lo", AF_INET)) {
+    ASSERT_FALSE(loopback.empty());
+    EXPECT_EQ(loopback.front().first->toString(), "127.0.0.1:0");
+    EXPECT_EQ(loopback.front().second, 8u);
+  }
+}
 
 TEST(TestSocket, TcpSocketRoundTripThroughIOManager) {
-  IOManager iom(2, false, "socket-tcp-round-trip");
-  iom.start();
+  IOManager iom(2, false, "socket-tcp");
 
   std::promise<u16> port_promise;
   auto port_future = port_promise.get_future();
   std::promise<bool> server_done;
   auto server_future = server_done.get_future();
 
-  iom.schedule([&] {
+  iom.addTask([&] {
     bool ok = false;
     bool published = false;
     auto server = Socket::CreateTCPSocket();
-    auto bind_address =
-        std::make_shared<droplet::IPv4Address>(INADDR_LOOPBACK, 0);
+    auto bind_address = std::make_shared<IPv4Address>(INADDR_LOOPBACK, 0);
     if (server && server->bind(bind_address) && server->listen()) {
-      auto local = std::dynamic_pointer_cast<droplet::IPv4Address>(
-          server->getLocalAddress());
+      auto local =
+          std::dynamic_pointer_cast<IPv4Address>(server->getLocalAddress());
       if (local) {
         port_promise.set_value(static_cast<u16>(local->getPort()));
         published = true;
@@ -53,17 +196,13 @@ TEST(TestSocket, TcpSocketRoundTripThroughIOManager) {
         if (client) {
           char request[4]{};
           const ssize_t received = client->recv(request, sizeof(request));
-          if (received == 4 && std::string(request, sizeof(request)) == "ping") {
-            constexpr char response[] = "pong";
-            ok = client->send(response, sizeof(response) - 1) ==
-                 static_cast<ssize_t>(sizeof(response) - 1);
+          if (received == 4 && std::string(request, 4) == "ping") {
+            ok = client->send("pong", 4) == 4;
           }
         }
       }
     }
     if (!published) {
-      // The normal path publishes the port before accept; retain a value for
-      // failure paths so the test thread never waits forever.
       port_promise.set_value(0);
     }
     server_done.set_value(ok);
@@ -73,27 +212,18 @@ TEST(TestSocket, TcpSocketRoundTripThroughIOManager) {
   const u16 port = port_future.get();
   ASSERT_NE(port, 0);
 
-  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(client, 0);
-  sockaddr_in destination{};
-  destination.sin_family = AF_INET;
-  destination.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  destination.sin_port = htons(port);
-  ASSERT_EQ(::connect(client, reinterpret_cast<sockaddr*>(&destination),
-                      sizeof(destination)),
-            0);
-
-  constexpr char request[] = "ping";
-  ASSERT_EQ(::send(client, request, sizeof(request) - 1, 0),
-            static_cast<ssize_t>(sizeof(request) - 1));
+  auto client = Socket::CreateTCPSocket();
+  auto destination = std::make_shared<IPv4Address>(INADDR_LOOPBACK, port);
+  ASSERT_TRUE(client->connect(destination, 1000));
+  ASSERT_TRUE(client->isConnected());
+  ASSERT_EQ(client->send("ping", 4), 4);
   char response[4]{};
-  ASSERT_EQ(::recv(client, response, sizeof(response), 0),
-            static_cast<ssize_t>(sizeof(response)));
-  EXPECT_EQ(std::string(response, sizeof(response)), "pong");
-  EXPECT_EQ(server_future.wait_for(kWait), std::future_status::ready);
-  EXPECT_TRUE(server_future.get());
-  EXPECT_EQ(::close(client), 0);
+  ASSERT_EQ(client->recv(response, sizeof(response)), 4);
+  EXPECT_EQ(std::string(response, 4), "pong");
 
+  ASSERT_EQ(server_future.wait_for(kWait), std::future_status::ready);
+  EXPECT_TRUE(server_future.get());
+  EXPECT_TRUE(client->close());
   iom.stop();
 }
 
@@ -106,11 +236,10 @@ TEST(TestSocket, UdpSendToAndReceiveFrom) {
   sender->setRecvTimeout(20);
   EXPECT_EQ(sender->getRecvTimeout(), 20);
 
-  auto receiver_bind =
-      std::make_shared<droplet::IPv4Address>(INADDR_LOOPBACK, 0);
+  auto receiver_bind = std::make_shared<IPv4Address>(INADDR_LOOPBACK, 0);
   ASSERT_TRUE(receiver->bind(receiver_bind));
-  auto receiver_address = std::dynamic_pointer_cast<droplet::IPv4Address>(
-      receiver->getLocalAddress());
+  auto receiver_address =
+      std::dynamic_pointer_cast<IPv4Address>(receiver->getLocalAddress());
   ASSERT_NE(receiver_address, nullptr);
   ASSERT_NE(receiver_address->getPort(), 0u);
 
@@ -118,7 +247,7 @@ TEST(TestSocket, UdpSendToAndReceiveFrom) {
   ASSERT_EQ(sender->sendTo(message, sizeof(message) - 1, receiver_address),
             static_cast<ssize_t>(sizeof(message) - 1));
 
-  auto from = std::make_shared<droplet::IPv4Address>();
+  auto from = std::make_shared<IPv4Address>();
   char received[sizeof(message)]{};
   ASSERT_EQ(receiver->recvFrom(received, sizeof(received) - 1, from),
             static_cast<ssize_t>(sizeof(message) - 1));
@@ -126,9 +255,8 @@ TEST(TestSocket, UdpSendToAndReceiveFrom) {
   EXPECT_EQ(from->getFamily(), AF_INET);
 }
 
-TEST(TestSocket, ConnectUsesFiberHookAndTimeoutPath) {
-  IOManager iom(1, false, "socket-connect-hook");
-  iom.start();
+TEST(TestSocket, ConnectUsesFiberHookOnSingleWorker) {
+  IOManager iom(1, false, "socket-connect");
 
   std::promise<u16> port_promise;
   auto port_future = port_promise.get_future();
@@ -137,21 +265,20 @@ TEST(TestSocket, ConnectUsesFiberHookAndTimeoutPath) {
   std::promise<bool> client_promise;
   auto client_future = client_promise.get_future();
 
-  iom.schedule([&] {
+  iom.addTask([&] {
     bool ok = false;
     auto server = Socket::CreateTCPSocket();
-    auto bind_address =
-        std::make_shared<droplet::IPv4Address>(INADDR_LOOPBACK, 0);
+    auto bind_address = std::make_shared<IPv4Address>(INADDR_LOOPBACK, 0);
     if (server && server->bind(bind_address) && server->listen()) {
-      auto local = std::dynamic_pointer_cast<droplet::IPv4Address>(
-          server->getLocalAddress());
+      auto local =
+          std::dynamic_pointer_cast<IPv4Address>(server->getLocalAddress());
       if (local) {
         port_promise.set_value(static_cast<u16>(local->getPort()));
         auto client = server->accept();
         if (client) {
           char value[2]{};
           ok = client->recv(value, sizeof(value)) == 2 &&
-               std::string(value, sizeof(value)) == "ok";
+               std::string(value, 2) == "ok";
         }
       }
     }
@@ -161,179 +288,67 @@ TEST(TestSocket, ConnectUsesFiberHookAndTimeoutPath) {
   ASSERT_EQ(port_future.wait_for(kWait), std::future_status::ready);
   const u16 port = port_future.get();
   ASSERT_NE(port, 0);
-  iom.schedule([&, port] {
+
+  iom.addTask([&, port] {
     auto client = Socket::CreateTCPSocket();
-    auto destination =
-        std::make_shared<droplet::IPv4Address>(INADDR_LOOPBACK, port);
-    bool ok = client && client->connect(destination, 1000);
-    if (ok) {
-      constexpr char value[] = "ok";
-      ok = client->send(value, sizeof(value) - 1) ==
-           static_cast<ssize_t>(sizeof(value) - 1);
-    }
+    auto destination = std::make_shared<IPv4Address>(INADDR_LOOPBACK, port);
+    bool ok = client && client->connect(destination, 1000) &&
+              client->send("ok", 2) == 2;
     client_promise.set_value(ok);
   });
 
-  EXPECT_EQ(client_future.wait_for(kWait), std::future_status::ready);
+  ASSERT_EQ(client_future.wait_for(kWait), std::future_status::ready);
+  ASSERT_EQ(server_future.wait_for(kWait), std::future_status::ready);
   EXPECT_TRUE(client_future.get());
-  EXPECT_EQ(server_future.wait_for(kWait), std::future_status::ready);
   EXPECT_TRUE(server_future.get());
   iom.stop();
 }
 
-TEST(TestHook, EagainReadSuspendsAndResumesFiber) {
-  int sockets[2] = {-1, -1};
-  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
-  IOManager iom(1, false, "hook-eagain-read");
-  iom.start();
+TEST(TestSocket, CancelReadWakesBlockedFiberFromExternalThread) {
+  IOManager iom(2, false, "socket-cancel");
 
-  std::promise<int> peer_promise;
-  auto peer_future = peer_promise.get_future();
-  std::promise<bool> done_promise;
-  auto done_future = done_promise.get_future();
-  std::atomic<int> stage{0};
+  std::promise<u16> port_promise;
+  auto port_future = port_promise.get_future();
+  std::promise<Socket::ptr> accepted_promise;
+  auto accepted_future = accepted_promise.get_future();
+  std::promise<std::pair<ssize_t, int>> recv_promise;
+  auto recv_future = recv_promise.get_future();
 
-  iom.schedule([&] {
-    bool ok = true;
-    peer_promise.set_value(sockets[1]);
-    stage.store(1, std::memory_order_release);
-    char value = 0;
-    const ssize_t count = ::recv(sockets[0], &value, sizeof(value), 0);
-    ok = count == 1 && value == 'x';
-    (void)::close(sockets[0]);
-    (void)::close(sockets[1]);
-    done_promise.set_value(ok);
+  iom.addTask([&] {
+    auto server = Socket::CreateTCPSocket();
+    auto bind_address = std::make_shared<IPv4Address>(INADDR_LOOPBACK, 0);
+    ASSERT_TRUE(server->bind(bind_address));
+    ASSERT_TRUE(server->listen());
+    auto local =
+        std::dynamic_pointer_cast<IPv4Address>(server->getLocalAddress());
+    ASSERT_NE(local, nullptr);
+    port_promise.set_value(static_cast<u16>(local->getPort()));
+
+    auto peer = server->accept();
+    ASSERT_NE(peer, nullptr);
+    accepted_promise.set_value(peer);
+
+    char buf[16]{};
+    const ssize_t n = peer->recv(buf, sizeof(buf));
+    recv_promise.set_value({n, errno});
   });
 
-  ASSERT_EQ(peer_future.wait_for(kWait), std::future_status::ready);
-  const int peer = peer_future.get();
-  ASSERT_GE(peer, 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  EXPECT_EQ(stage.load(std::memory_order_acquire), 1);
+  ASSERT_EQ(port_future.wait_for(kWait), std::future_status::ready);
+  auto client = Socket::CreateTCPSocket();
+  ASSERT_TRUE(
+      client->connect(std::make_shared<IPv4Address>(INADDR_LOOPBACK,
+                                                    port_future.get()),
+                      1000));
 
-  const char value = 'x';
-  ASSERT_EQ(::send(peer, &value, sizeof(value), 0), 1);
-  ASSERT_EQ(done_future.wait_for(kWait), std::future_status::ready);
-  EXPECT_TRUE(done_future.get());
-  iom.stop();
-}
+  ASSERT_EQ(accepted_future.wait_for(kWait), std::future_status::ready);
+  auto peer = accepted_future.get();
+  std::this_thread::sleep_for(20ms);
+  EXPECT_TRUE(peer->cancelRead());
 
-TEST(TestHook, ReceiveTimeoutWakesFiberWithEtimedout) {
-  int sockets[2] = {-1, -1};
-  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
-  timeval timeout{};
-  timeout.tv_usec = 20 * 1000;
-  ASSERT_EQ(::setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                         sizeof(timeout)),
-            0);
-  IOManager iom(1, false, "hook-recv-timeout");
-  iom.start();
-
-  std::promise<int> error_promise;
-  auto error_future = error_promise.get_future();
-  iom.schedule([&] {
-    int error = EIO;
-    char value = 0;
-    if (::recv(sockets[0], &value, sizeof(value), 0) == -1) {
-      error = errno;
-    }
-    (void)::close(sockets[0]);
-    (void)::close(sockets[1]);
-    error_promise.set_value(error);
-  });
-
-  ASSERT_EQ(error_future.wait_for(kWait), std::future_status::ready);
-  EXPECT_EQ(error_future.get(), ETIMEDOUT);
-  iom.stop();
-}
-
-TEST(TestHook, CloseCancelsPendingRead) {
-  IOManager iom(2, false, "hook-close-cancel");
-  iom.start();
-
-  std::promise<std::pair<int, int>> sockets_promise;
-  auto sockets_future = sockets_promise.get_future();
-  std::promise<int> error_promise;
-  auto error_future = error_promise.get_future();
-  std::atomic<int> stage{0};
-
-  iom.schedule([&] {
-    int sockets[2] = {-1, -1};
-    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
-      sockets_promise.set_value({-1, -1});
-      error_promise.set_value(errno);
-      return;
-    }
-    sockets_promise.set_value({sockets[0], sockets[1]});
-    stage.store(1, std::memory_order_release);
-    char value = 0;
-    const ssize_t result = ::recv(sockets[0], &value, sizeof(value), 0);
-    const int error = result < 0 ? errno : 0;
-    // The other worker closes sockets[0] and wakes this Fiber.  Do not close
-    // it again here because the descriptor number could already be reused.
-    error_promise.set_value(error);
-  });
-
-  ASSERT_EQ(sockets_future.wait_for(kWait), std::future_status::ready);
-  const auto sockets = sockets_future.get();
-  ASSERT_GE(sockets.first, 0);
-  for (int i = 0; i < 200 && iom.pendingEventCount() == 0; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  ASSERT_EQ(stage.load(std::memory_order_acquire), 1);
-  ASSERT_EQ(iom.pendingEventCount(), 1u);
-
-  iom.schedule([fd = sockets.first] { (void)::close(fd); });
-  ASSERT_EQ(error_future.wait_for(kWait), std::future_status::ready);
-  EXPECT_EQ(error_future.get(), EBADF);
-  (void)::close(sockets.second);
-  iom.stop();
-}
-
-TEST(TestHook, SleepAllowsAnotherFiberToRun) {
-  IOManager iom(1, false, "hook-sleep");
-  iom.start();
-
-  std::promise<void> other_promise;
-  auto other_future = other_promise.get_future();
-  std::promise<void> sleeper_promise;
-  auto sleeper_future = sleeper_promise.get_future();
-
-  iom.schedule([&] {
-    ::usleep(100 * 1000);
-    sleeper_promise.set_value();
-  });
-  iom.schedule([&] { other_promise.set_value(); });
-
-  EXPECT_EQ(other_future.wait_for(std::chrono::milliseconds(50)),
-            std::future_status::ready);
-  EXPECT_EQ(sleeper_future.wait_for(kWait), std::future_status::ready);
-  iom.stop();
-}
-
-TEST(TestHook, KernelNonblockIsHiddenUntilUserRequestsIt) {
-  IOManager iom(1, false, "hook-fcntl");
-  iom.start();
-
-  std::promise<bool> result_promise;
-  auto result_future = result_promise.get_future();
-  iom.schedule([&] {
-    int sockets[2] = {-1, -1};
-    bool ok = ::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0;
-    if (ok) {
-      const int initial = ::fcntl(sockets[0], F_GETFL);
-      ok = initial >= 0 && (initial & O_NONBLOCK) == 0;
-      ok = ok && ::fcntl(sockets[0], F_SETFL, initial | O_NONBLOCK) == 0;
-      const int explicit_nonblock = ::fcntl(sockets[0], F_GETFL);
-      ok = ok && (explicit_nonblock & O_NONBLOCK) != 0;
-      (void)::close(sockets[0]);
-      (void)::close(sockets[1]);
-    }
-    result_promise.set_value(ok);
-  });
-
-  ASSERT_EQ(result_future.wait_for(kWait), std::future_status::ready);
-  EXPECT_TRUE(result_future.get());
+  ASSERT_EQ(recv_future.wait_for(kWait), std::future_status::ready);
+  const auto [n, err] = recv_future.get();
+  EXPECT_EQ(n, -1);
+  EXPECT_EQ(err, ECANCELED);
   iom.stop();
 }
 

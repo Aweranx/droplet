@@ -1,8 +1,7 @@
 #pragma once
 
-#include <droplet/types.h>
-
 #include <droplet/export.h>
+#include <droplet/types.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -26,14 +25,13 @@ namespace droplet {
  */
 class DROPLET_API Address {
  public:
-  using Ptr = std::shared_ptr<Address>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<Address>;
 
-  static Ptr Create(const sockaddr* address, socklen_t length);
+  static ptr Create(const sockaddr* address, socklen_t length);
   // 解析主机名或 IP，返回所有符合条件的地址。
-  static bool Lookup(std::vector<Ptr>& result, const std::string& host,
+  static bool Lookup(std::vector<ptr>& result, const std::string& host,
                      int family = AF_INET, int type = 0, int protocol = 0);
-  static Ptr LookupAny(const std::string& host, int family = AF_INET,
+  static ptr LookupAny(const std::string& host, int family = AF_INET,
                        int type = 0, int protocol = 0);
 
   static std::shared_ptr<class IPAddress> LookupAnyIPAddress(
@@ -42,11 +40,11 @@ class DROPLET_API Address {
 
   // 获取本机所有网卡地址。
   static bool GetInterfaceAddresses(
-      std::multimap<std::string, std::pair<Ptr, u32>>& result,
+      std::multimap<std::string, std::pair<ptr, u32>>& result,
       int family = AF_INET);
-  static bool GetInterfaceAddresses(
-      std::vector<std::pair<Ptr, u32>>& result, const std::string& iface,
-      int family = AF_INET);
+  static bool GetInterfaceAddresses(std::vector<std::pair<ptr, u32>>& result,
+                                    const std::string& iface,
+                                    int family = AF_INET);
 
   virtual ~Address() = default;
 
@@ -74,15 +72,14 @@ std::ostream& operator<<(std::ostream& os, const Address& address);
 /** @brief IP 地址抽象基类。 */
 class DROPLET_API IPAddress : public Address {
  public:
-  using Ptr = std::shared_ptr<IPAddress>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<IPAddress>;
 
-  static Ptr Create(const char* address, u16 port = 0);
+  static ptr Create(const char* address, u16 port = 0);
 
-  virtual Ptr broadcastAddress(u32 prefix_length) const = 0;
-  virtual Ptr networkAddress(u32 prefix_length) const = 0;
+  virtual ptr broadcastAddress(u32 prefix_length) const = 0;
+  virtual ptr networkAddress(u32 prefix_length) const = 0;
 
-  virtual Ptr subnetMask(u32 prefix_length) const = 0;
+  virtual ptr subnetMask(u32 prefix_length) const = 0;
 
   [[nodiscard]] virtual u32 getPort() const noexcept = 0;
   virtual void setPort(u16 port) noexcept = 0;
@@ -94,10 +91,9 @@ class DROPLET_API IPAddress : public Address {
 /** @brief IPv4 地址。 */
 class DROPLET_API IPv4Address final : public IPAddress {
  public:
-  using Ptr = std::shared_ptr<IPv4Address>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<IPv4Address>;
 
-  static Ptr Create(const char* address, u16 port = 0);
+  static ptr Create(const char* address, u16 port = 0);
 
   explicit IPv4Address(const sockaddr_in& address);
   explicit IPv4Address(u32 address = INADDR_ANY, u16 port = 0);
@@ -107,12 +103,10 @@ class DROPLET_API IPv4Address final : public IPAddress {
   [[nodiscard]] socklen_t getAddrLen() const noexcept override;
   std::ostream& insert(std::ostream& os) const override;
 
-  [[nodiscard]] IPAddress::Ptr broadcastAddress(
+  [[nodiscard]] IPAddress::ptr broadcastAddress(
       u32 prefix_length) const override;
-  [[nodiscard]] IPAddress::Ptr networkAddress(
-      u32 prefix_length) const override;
-  [[nodiscard]] IPAddress::Ptr subnetMask(
-      u32 prefix_length) const override;
+  [[nodiscard]] IPAddress::ptr networkAddress(u32 prefix_length) const override;
+  [[nodiscard]] IPAddress::ptr subnetMask(u32 prefix_length) const override;
   [[nodiscard]] u32 getPort() const noexcept override;
   void setPort(u16 port) noexcept override;
 
@@ -123,10 +117,9 @@ class DROPLET_API IPv4Address final : public IPAddress {
 /** @brief IPv6 地址。 */
 class DROPLET_API IPv6Address final : public IPAddress {
  public:
-  using Ptr = std::shared_ptr<IPv6Address>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<IPv6Address>;
 
-  static Ptr Create(const char* address, u16 port = 0);
+  static ptr Create(const char* address, u16 port = 0);
 
   IPv6Address();
   explicit IPv6Address(const sockaddr_in6& address);
@@ -137,12 +130,10 @@ class DROPLET_API IPv6Address final : public IPAddress {
   [[nodiscard]] socklen_t getAddrLen() const noexcept override;
   std::ostream& insert(std::ostream& os) const override;
 
-  [[nodiscard]] IPAddress::Ptr broadcastAddress(
+  [[nodiscard]] IPAddress::ptr broadcastAddress(
       u32 prefix_length) const override;
-  [[nodiscard]] IPAddress::Ptr networkAddress(
-      u32 prefix_length) const override;
-  [[nodiscard]] IPAddress::Ptr subnetMask(
-      u32 prefix_length) const override;
+  [[nodiscard]] IPAddress::ptr networkAddress(u32 prefix_length) const override;
+  [[nodiscard]] IPAddress::ptr subnetMask(u32 prefix_length) const override;
   [[nodiscard]] u32 getPort() const noexcept override;
   void setPort(u16 port) noexcept override;
 
@@ -153,7 +144,7 @@ class DROPLET_API IPv6Address final : public IPAddress {
 /** @brief Unix domain socket 地址。 */
 class DROPLET_API UnixAddress final : public Address {
  public:
-  using Ptr = std::shared_ptr<UnixAddress>;
+  using ptr = std::shared_ptr<UnixAddress>;
 
   UnixAddress();
   explicit UnixAddress(std::string path);
@@ -176,7 +167,7 @@ class DROPLET_API UnixAddress final : public Address {
 /** @brief 无法识别协议族时保存原始 sockaddr 的地址类型。 */
 class DROPLET_API UnknownAddress final : public Address {
  public:
-  using Ptr = std::shared_ptr<UnknownAddress>;
+  using ptr = std::shared_ptr<UnknownAddress>;
 
   UnknownAddress(const sockaddr& address, socklen_t length);
   explicit UnknownAddress(int family);

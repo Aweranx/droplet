@@ -1,20 +1,18 @@
 #pragma once
 
-#include <droplet/types.h>
-
-#include <droplet/socket/address.h>
 #include <droplet/export.h>
+#include <droplet/socket/address.h>
+#include <droplet/types.h>
 #include <droplet/utils/noncopyable.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <ostream>
 #include <string>
-
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
 
 namespace droplet {
 
@@ -30,7 +28,7 @@ class IOManager;
 class DROPLET_API Socket : public std::enable_shared_from_this<Socket>,
                            public Noncopyable {
  public:
-  using Ptr = std::shared_ptr<Socket>;
+  using ptr = std::shared_ptr<Socket>;
   using WeakPtr = std::weak_ptr<Socket>;
 
   enum Type : int {
@@ -44,14 +42,14 @@ class DROPLET_API Socket : public std::enable_shared_from_this<Socket>,
     UNIX = AF_UNIX,
   };
 
-  static Ptr CreateTCP(Address::Ptr address);
-  static Ptr CreateUDP(Address::Ptr address);
-  static Ptr CreateTCPSocket();
-  static Ptr CreateUDPSocket();
-  static Ptr CreateTCPSocket6();
-  static Ptr CreateUDPSocket6();
-  static Ptr CreateUnixTCPSocket();
-  static Ptr CreateUnixUDPSocket();
+  static ptr CreateTCP(Address::ptr address);
+  static ptr CreateUDP(Address::ptr address);
+  static ptr CreateTCPSocket();
+  static ptr CreateUDPSocket();
+  static ptr CreateTCPSocket6();
+  static ptr CreateUDPSocket6();
+  static ptr CreateUnixTCPSocket();
+  static ptr CreateUnixUDPSocket();
 
   Socket(int family, int type, int protocol = 0);
   virtual ~Socket();
@@ -67,16 +65,15 @@ class DROPLET_API Socket : public std::enable_shared_from_this<Socket>,
     socklen_t length = sizeof(T);
     return getOption(level, option, &result, &length);
   }
-  bool setOption(int level, int option, const void* result,
-                 socklen_t length);
+  bool setOption(int level, int option, const void* result, socklen_t length);
   template <class T>
   bool setOption(int level, int option, const T& value) {
     return setOption(level, option, &value, sizeof(T));
   }
 
-  virtual Ptr accept();
-  virtual bool bind(const Address::Ptr& address);
-  virtual bool connect(const Address::Ptr& address,
+  virtual ptr accept();
+  virtual bool bind(const Address::ptr& address);
+  virtual bool connect(const Address::ptr& address,
                        u64 timeout_ms = UINT64_MAX);
   virtual bool reconnect(u64 timeout_ms = UINT64_MAX);
   virtual bool listen(int backlog = SOMAXCONN);
@@ -85,18 +82,18 @@ class DROPLET_API Socket : public std::enable_shared_from_this<Socket>,
   virtual ssize_t send(const void* buffer, size_t length, int flags = 0);
   virtual ssize_t send(const iovec* buffers, size_t length, int flags = 0);
   virtual ssize_t sendTo(const void* buffer, size_t length,
-                         const Address::Ptr& to, int flags = 0);
+                         const Address::ptr& to, int flags = 0);
   virtual ssize_t sendTo(const iovec* buffers, size_t length,
-                         const Address::Ptr& to, int flags = 0);
+                         const Address::ptr& to, int flags = 0);
   virtual ssize_t recv(void* buffer, size_t length, int flags = 0);
   virtual ssize_t recv(iovec* buffers, size_t length, int flags = 0);
-  virtual ssize_t recvFrom(void* buffer, size_t length, Address::Ptr from,
+  virtual ssize_t recvFrom(void* buffer, size_t length, Address::ptr from,
                            int flags = 0);
-  virtual ssize_t recvFrom(iovec* buffers, size_t length, Address::Ptr from,
+  virtual ssize_t recvFrom(iovec* buffers, size_t length, Address::ptr from,
                            int flags = 0);
 
-  [[nodiscard]] Address::Ptr getRemoteAddress();
-  [[nodiscard]] Address::Ptr getLocalAddress();
+  [[nodiscard]] Address::ptr getRemoteAddress();
+  [[nodiscard]] Address::ptr getLocalAddress();
   [[nodiscard]] int getFamily() const noexcept { return family_; }
   [[nodiscard]] int getType() const noexcept { return type_; }
   [[nodiscard]] int getProtocol() const noexcept { return protocol_; }
@@ -123,8 +120,8 @@ class DROPLET_API Socket : public std::enable_shared_from_this<Socket>,
   int type_;
   int protocol_;
   bool connected_{false};
-  Address::Ptr local_address_;
-  Address::Ptr remote_address_;
+  Address::ptr local_address_;
+  Address::ptr remote_address_;
 };
 
 std::ostream& operator<<(std::ostream& os, const Socket& socket);
