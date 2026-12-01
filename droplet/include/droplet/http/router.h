@@ -1,0 +1,168 @@
+#pragma once
+
+#include <droplet/export.h>
+#include <droplet/http/http.h>
+#include <droplet/http/http_request.h>
+#include <droplet/http/http_response.h>
+#include <droplet/http/http_session.h>
+#include <droplet/types.h>
+
+#include <any>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace droplet::http {
+
+class HttpRouter;
+
+/**
+ * @brief 现代协程 HTTP 请求上下文（兼具 Gin Context 与 Go ResponseWriter 职责）。
+ *
+ * - 支持整包快捷响应（json / text / status）；
+ * - 支持流式 SSE / Chunked 响应（startStream -> writeChunk / writeSseData -> finishStream）；
+ * - 支持洋葱模型中间件（next / abort）与请求级键值透传（set / get）。
+ */
+class DROPLET_API HttpContext final {
+ public:
+  using Handler = std::function<void(HttpContext&)>;
+
+  HttpContext(HttpRequest::ptr request, HttpResponse::ptr response,
+              HttpSession::ptr session);
+
+  [[nodiscard]] const HttpRequest::ptr& request() const noexcept {
+    return request_;
+  }
+  [[nodiscard]] const HttpResponse::ptr& response() const noexcept {
+    return response_;
+  }
+  [[nodiscard]] const HttpSession::ptr& session() const noexcept {
+    return session_;
+  }
+
+  // 路径参数（如 /admin/backends/:id）
+  [[nodiscard]] std::string param(std::string_view key,
+                                  std::string default_value = {}) const;
+
+  // 请求级上下文键值（供中间件传递 trace_id、model、路由节点等）
+  void set(std::string key, std::any value);
+  template <typename T>
+  [[nodiscard]] const T* get(std::string_view key) const noexcept {
+    const auto it = values_.find(std::string(key));
+    if (it == values_.end()) {
+      return nullptr;
+    }
+    return std::any_cast<T>(&it->second);
+  }
+
+  // 整包响应快捷方法
+  void status(HttpStatus code) noexcept;
+  void text(HttpStatus code, std::string body);
+  void json(HttpStatus code, std::string body);
+
+  // FOCUSPOINT: 流式 SSE / Chunked 响应接口：
+  // startStream 立即发出 HTTP 响应头（Transfer-Encoding: chunked），后续通过
+  // writeChunk / writeSseData 实时推送给下游；完成后调用 finishStream 发送 0\r\n\r\n。
+  [[nodiscard]] bool startStream(
+      HttpStatus code = HttpStatus::OK,
+      std::string_view content_type = "text/event-stream; charset=utf-8",
+      const HttpMap& extra_headers = {});
+  [[nodiscard]] bool writeChunk(std::string_view data);
+  [[nodiscard]] bool writeSseData(std::string_view payload);
+  [[nodiscard]] bool finishStream();
+
+  [[nodiscard]] bool isResponseWritten() const noexcept {
+    return response_written_;
+  }
+  [[nodiscard]] bool isStreamStarted() const noexcept {
+    return stream_started_;
+  }
+  [[nodiscard]] bool isStreamFinished() const noexcept {
+    return stream_finished_;
+  }
+
+  // 洋葱模型中间件推进与中止
+  void next();
+  void abort() noexcept { aborted_ = true; }
+  [[nodiscard]] bool isAborted() const noexcept { return aborted_; }
+
+ private:
+  friend class HttpRouter;
+
+  void setParams(std::unordered_map<std::string, std::string> params) noexcept {
+    params_ = std::move(params);
+  }
+  void setChain(std::vector<Handler> chain) noexcept {
+    chain_ = std::move(chain);
+    chain_index_ = 0;
+  }
+
+ private:
+  HttpRequest::ptr request_;
+  HttpResponse::ptr response_;
+  HttpSession::ptr session_;
+  std::unordered_map<std::string, std::string> params_;
+  std::unordered_map<std::string, std::any> values_;
+  std::vector<Handler> chain_;
+  std::size_t chain_index_{0};
+  bool aborted_{false};
+  bool response_written_{false};
+  bool stream_started_{false};
+  bool stream_finished_{false};
+};
+
+/**
+ * @brief 支持 HTTP Method、路径参数(:param)、前缀通配符(*)与洋葱中间件的路由器。
+ */
+class DROPLET_API HttpRouter final {
+ public:
+  using Ptr = std::shared_ptr<HttpRouter>;
+  using ptr = Ptr;
+  using Handler = HttpContext::Handler;
+  using Middleware = HttpContext::Handler;
+
+  HttpRouter() = default;
+
+  void use(Middleware middleware);
+
+  void handle(HttpMethod method, std::string pattern, Handler handler);
+  void any(std::string pattern, Handler handler);
+  void get(std::string pattern, Handler handler);
+  void post(std::string pattern, Handler handler);
+  void put(std::string pattern, Handler handler);
+  void del(std::string pattern, Handler handler);
+
+  void setNotFoundHandler(Handler handler);
+
+  [[nodiscard]] bool hasRoutes() const;
+
+  /** @brief 执行全局中间件链与命中的路由处理器（未命中则执行 404 处理器）。 */
+  void dispatch(HttpContext& ctx) const;
+
+ private:
+  struct Route {
+    HttpMethod method{HttpMethod::INVALID_METHOD};  // INVALID_METHOD 表示匹配任意 Method
+    std::string pattern;
+    std::vector<std::string> segments;
+    bool has_wildcard{false};
+    Handler handler;
+  };
+
+  static std::vector<std::string> SplitPath(std::string_view path);
+  static bool MatchRoute(const Route& route,
+                         const std::vector<std::string>& path_segments,
+                         std::unordered_map<std::string, std::string>& params);
+
+ private:
+  mutable std::shared_mutex mutex_;
+  std::vector<Middleware> middlewares_;
+  std::vector<Route> routes_;
+  Handler not_found_handler_;
+};
+
+}  // namespace droplet::http

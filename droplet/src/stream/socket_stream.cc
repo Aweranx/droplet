@@ -1,13 +1,12 @@
-#include "droplet/stream/socket_stream.h"
+#include <droplet/stream/socket_stream.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <vector>
 
 namespace droplet {
 
-SocketStream::SocketStream(Socket::Ptr socket, bool owner)
+SocketStream::SocketStream(Socket::ptr socket, bool owner)
     : socket_(std::move(socket)), owner_(owner) {}
 
 SocketStream::~SocketStream() {
@@ -21,7 +20,7 @@ bool SocketStream::isConnected() const noexcept {
 }
 
 int SocketStream::read(void* buffer, std::size_t length) {
-  if (!isConnected() || (!buffer && length != 0)) {
+  if (!isConnected() || (buffer == nullptr && length != 0)) {
     return -1;
   }
   if (length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
@@ -31,7 +30,9 @@ int SocketStream::read(void* buffer, std::size_t length) {
   return static_cast<int>(socket_->recv(buffer, length));
 }
 
-int SocketStream::read(ByteArray::Ptr buffer, std::size_t length) {
+// FOCUSPOINT: 通过 ByteArray::getWriteBuffers 导出链式内存块的 iovec 数组，
+// 直接由 recvmsg 零拷贝写入各分段节点，成功后再统一推进 ByteArray 游标。
+int SocketStream::read(ByteArray::ptr buffer, std::size_t length) {
   if (!isConnected() || (!buffer && length != 0)) {
     return -1;
   }
@@ -39,7 +40,7 @@ int SocketStream::read(ByteArray::Ptr buffer, std::size_t length) {
     return 0;
   }
   std::vector<iovec> buffers;
-  const auto available = buffer->getWriteBuffers(buffers, length);
+  const u64 available = buffer->getWriteBuffers(buffers, length);
   if (available == 0 || buffers.empty()) {
     return 0;
   }
@@ -52,7 +53,7 @@ int SocketStream::read(ByteArray::Ptr buffer, std::size_t length) {
 }
 
 int SocketStream::write(const void* buffer, std::size_t length) {
-  if (!isConnected() || (!buffer && length != 0)) {
+  if (!isConnected() || (buffer == nullptr && length != 0)) {
     return -1;
   }
   if (length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
@@ -62,7 +63,9 @@ int SocketStream::write(const void* buffer, std::size_t length) {
   return static_cast<int>(socket_->send(buffer, length));
 }
 
-int SocketStream::write(ByteArray::Ptr buffer, std::size_t length) {
+// FOCUSPOINT: 通过 ByteArray::getReadBuffers 导出可读区间的 iovec 数组，
+// 直接由 sendmsg 零拷贝发出，成功后再统一推进 ByteArray 游标。
+int SocketStream::write(ByteArray::ptr buffer, std::size_t length) {
   if (!isConnected() || (!buffer && length != 0)) {
     return -1;
   }
@@ -70,7 +73,7 @@ int SocketStream::write(ByteArray::Ptr buffer, std::size_t length) {
     return 0;
   }
   std::vector<iovec> buffers;
-  const auto available = buffer->getReadBuffers(buffers, length);
+  const u64 available = buffer->getReadBuffers(buffers, length);
   if (available == 0 || buffers.empty()) {
     return 0;
   }
@@ -88,11 +91,11 @@ void SocketStream::close() {
   }
 }
 
-Address::Ptr SocketStream::getRemoteAddress() const {
+Address::ptr SocketStream::getRemoteAddress() const {
   return socket_ ? socket_->getRemoteAddress() : nullptr;
 }
 
-Address::Ptr SocketStream::getLocalAddress() const {
+Address::ptr SocketStream::getLocalAddress() const {
   return socket_ ? socket_->getLocalAddress() : nullptr;
 }
 

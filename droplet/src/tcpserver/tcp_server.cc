@@ -1,8 +1,7 @@
-#include "droplet/tcpserver/tcp_server.h"
-#include <droplet/types.h>
-
 #include <droplet/config/config.h>
 #include <droplet/logger/log.h>
+#include <droplet/tcpserver/tcp_server.h>
+#include <droplet/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -17,16 +16,13 @@ namespace droplet {
 
 namespace {
 
+const LoggerPtr g_logger = DROPLET_LOG_NAME("system");
+
 ConfigVar<u64>::ptr TcpServerRecvTimeout() {
   static auto timeout = Config::Lookup<u64>(
       "tcp_server.read_timeout", TcpServer::kDefaultRecvTimeoutMs,
       "TCP server client receive timeout in milliseconds");
   return timeout;
-}
-
-LoggerPtr TcpServerLogger() {
-  static auto logger = GetLogger("system");
-  return logger;
 }
 
 }  // namespace
@@ -35,27 +31,31 @@ TcpServer::TcpServer(IOManager* worker, IOManager* io_worker,
                      IOManager* accept_worker)
     : worker_(worker), io_worker_(io_worker), accept_worker_(accept_worker) {
   if (const auto timeout = TcpServerRecvTimeout()) {
-    recv_timeout_ms_.store(timeout->getValue(), std::memory_order_relaxed);
+    recv_timeout_ms_.store(timeout->getValue(), std::memory_order_release);
   }
 }
 
 TcpServer::~TcpServer() {
-  std::vector<Socket::Ptr> listeners;
+  std::vector<Socket::ptr> listeners;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     listeners.swap(listeners_);
   }
+  stopped_.store(true, std::memory_order_release);
   closeListeners(std::move(listeners));
 }
 
-bool TcpServer::bind(const Address::Ptr& address) {
-  std::vector<Address::Ptr> addresses{address};
-  std::vector<Address::Ptr> failures;
+bool TcpServer::bind(const Address::ptr& address) {
+  std::vector<Address::ptr> addresses{address};
+  std::vector<Address::ptr> failures;
   return bind(addresses, failures);
 }
 
-bool TcpServer::bind(const std::vector<Address::Ptr>& addresses,
-                     std::vector<Address::Ptr>& failures) {
+// FOCUSPOINT: 多地址绑定采用全有或全无（all-or-nothing）语义：
+// 只要有任一地址 bind/listen 失败，立即回滚关闭本次已创建的全部监听 socket，
+// 避免服务处于半绑定状态。
+bool TcpServer::bind(const std::vector<Address::ptr>& addresses,
+                     std::vector<Address::ptr>& failures) {
   failures.clear();
   if (addresses.empty()) {
     errno = EINVAL;
@@ -66,32 +66,35 @@ bool TcpServer::bind(const std::vector<Address::Ptr>& addresses,
     return false;
   }
 
-  std::vector<Socket::Ptr> listeners;
+  std::vector<Socket::ptr> listeners;
   listeners.reserve(addresses.size());
   int last_error = 0;
+
   for (const auto& address : addresses) {
     if (!address) {
       last_error = EINVAL;
       failures.push_back(address);
       continue;
     }
- 
-    auto listener = Socket::CreateTCP(address);
-    if (!listener || !listener->bind(address) || !listener->listen()) {
-      const int error = errno;
-      last_error = error;
-      DROPLET_LOG_ERROR(TcpServerLogger())
-          << "TcpServer bind/listen failed: address=" << address->toString()
-          << " errno=" << error << " error=" << std::strerror(error);
+
+    auto sock = Socket::CreateTCP(address);
+    if (!sock || !sock->bind(address) || !sock->listen()) {
+      last_error = errno != 0 ? errno : EIO;
+      LOG_ERROR << "TcpServer bind/listen failed: addr=" << *address
+                << " errno=" << last_error << " (" << std::strerror(last_error)
+                << ")";
       failures.push_back(address);
+      if (sock) {
+        (void)sock->close();
+      }
       continue;
     }
-    listeners.push_back(std::move(listener));
+    listeners.push_back(std::move(sock));
   }
 
   if (!failures.empty()) {
     closeListeners(std::move(listeners));
-    errno = last_error;
+    errno = last_error != 0 ? last_error : EIO;
     return false;
   }
 
@@ -110,7 +113,8 @@ bool TcpServer::bind(const std::vector<Address::Ptr>& addresses,
 }
 
 bool TcpServer::start() {
-  if (!worker_ || !io_worker_ || !accept_worker_) {
+  if (worker_ == nullptr || io_worker_ == nullptr ||
+      accept_worker_ == nullptr) {
     errno = EINVAL;
     return false;
   }
@@ -121,7 +125,7 @@ bool TcpServer::start() {
     return false;
   }
 
-  std::vector<Socket::Ptr> listeners;
+  std::vector<Socket::ptr> listeners;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!stopped_.load(std::memory_order_acquire)) {
@@ -135,16 +139,20 @@ bool TcpServer::start() {
     listeners = listeners_;
   }
 
+  // FOCUSPOINT: 为每个监听 socket 在 accept_worker_ 上投递独立 accept 协程，
+  // 通过持有 self 保证 server 存活至所有 accept 循环退出。
   for (const auto& listener : listeners) {
-    accept_worker_->schedule([self, listener] { self->startAccept(listener); });
+    accept_worker_->addTask([self, listener] { self->startAccept(listener); });
   }
   return true;
 }
 
+// FOCUSPOINT: stop() 置位停止标志并取出所有监听 socket，主动 cancelAccept + close，
+// 利用跨管理器取消机制立即唤醒阻塞在 accept() 上的协程，无需等待超时。
 void TcpServer::stop() {
-  const bool was_running = !stopped_.exchange(true, std::memory_order_acq_rel);
+  stopped_.store(true, std::memory_order_release);
 
-  std::vector<Socket::Ptr> listeners;
+  std::vector<Socket::ptr> listeners;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     listeners.swap(listeners_);
@@ -152,23 +160,7 @@ void TcpServer::stop() {
   if (listeners.empty()) {
     return;
   }
-
-  // 尚未 start 时没有等待中的 accept Fiber，可以在调用线程直接关闭。
-  if (!was_running || !accept_worker_) {
-    closeListeners(std::move(listeners));
-    return;
-  }
-
-  auto self = weak_from_this().lock();
-  if (!self || IOManager::GetThis() == accept_worker_) {
-    closeListeners(std::move(listeners));
-    return;
-  }
-
-  // close hook 会在当前 IOManager 中取消监听事件并恢复 accept Fiber。
-  accept_worker_->schedule([self, listeners = std::move(listeners)]() mutable {
-    self->closeListeners(std::move(listeners));
-  });
+  closeListeners(std::move(listeners));
 }
 
 std::string TcpServer::getName() const {
@@ -191,13 +183,13 @@ void TcpServer::setType(std::string type) {
   type_ = std::move(type);
 }
 
-std::vector<Socket::Ptr> TcpServer::getSockets() const {
+std::vector<Socket::ptr> TcpServer::getSockets() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return listeners_;
 }
 
 std::string TcpServer::toString(const std::string& prefix) const {
-  std::vector<Socket::Ptr> listeners;
+  std::vector<Socket::ptr> listeners;
   std::string name;
   std::string type;
   {
@@ -209,10 +201,11 @@ std::string TcpServer::toString(const std::string& prefix) const {
 
   std::ostringstream output;
   output << prefix << "[type=" << type << " name=" << name
-         << " worker=" << (worker_ ? worker_->getName() : "")
-         << " io_worker=" << (io_worker_ ? io_worker_->getName() : "")
+         << " worker=" << (worker_ != nullptr ? worker_->getName() : "")
+         << " io_worker="
+         << (io_worker_ != nullptr ? io_worker_->getName() : "")
          << " accept_worker="
-         << (accept_worker_ ? accept_worker_->getName() : "")
+         << (accept_worker_ != nullptr ? accept_worker_->getName() : "")
          << " recv_timeout=" << getRecvTimeout() << " stopped=" << isStop()
          << ']';
   const std::string child_prefix = prefix + "  ";
@@ -227,51 +220,51 @@ std::string TcpServer::toString(const std::string& prefix) const {
   return output.str();
 }
 
-void TcpServer::handleClient(Socket::Ptr client) {
+void TcpServer::handleClient(Socket::ptr client) {
   if (client) {
-    DROPLET_LOG_INFO(TcpServerLogger())
-        << "TcpServer handleClient: " << *client;
+    LOG_INFO << "TcpServer handleClient: " << *client;
   }
 }
 
-void TcpServer::startAccept(Socket::Ptr listener) {
+void TcpServer::startAccept(Socket::ptr listener) {
   while (!isStop() && listener && listener->isValid()) {
-    Socket::Ptr client = listener->accept();
+    Socket::ptr client = listener->accept();
     if (client) {
       const u64 timeout = getRecvTimeout();
       const i64 socket_timeout =
-          timeout == UINT64_MAX
+          timeout == INVALID64
               ? -1
               : static_cast<i64>(std::min<u64>(
-                    timeout, static_cast<u64>(
-                                 std::numeric_limits<i64>::max())));
+                    timeout,
+                    static_cast<u64>(std::numeric_limits<i64>::max())));
       client->setRecvTimeout(socket_timeout);
 
+      // FOCUSPOINT: 将新连接投递给 io_worker_ 处理，accept_worker_ 立即继续接收下一连接
       auto self = shared_from_this();
-      io_worker_->schedule([self, client = std::move(client)]() mutable {
+      io_worker_->addTask([self, client = std::move(client)]() mutable {
         self->handleClient(std::move(client));
       });
       continue;
     }
 
     const int error = errno;
-    if (isStop() || error == EBADF || error == EINVAL) {
+    if (isStop() || error == EBADF || error == EINVAL || error == ECANCELED) {
       break;
     }
-    DROPLET_LOG_ERROR(TcpServerLogger())
-        << "TcpServer accept failed: fd=" << listener->getSocket()
-        << " errno=" << error << " error=" << std::strerror(error);
+    LOG_ERROR << "TcpServer accept failed: fd=" << listener->getSocket()
+              << " errno=" << error << " (" << std::strerror(error) << ")";
 
-    // 资源耗尽等持续错误不能形成忙循环；调度线程中 usleep 会被 hook。
+    // 遇 EMFILE 等持续错误时短暂协程休眠退避，避免 CPU 100% 忙循环
     (void)::usleep(10 * 1000);
   }
 }
 
-void TcpServer::closeListeners(std::vector<Socket::Ptr> listeners) {
+void TcpServer::closeListeners(std::vector<Socket::ptr> listeners) {
   for (auto& listener : listeners) {
     if (!listener) {
       continue;
     }
+    (void)listener->cancelAccept();
     (void)listener->close();
   }
 }

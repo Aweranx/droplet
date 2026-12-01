@@ -31,27 +31,21 @@ protected:
         true, &io_worker_, &io_worker_, &accept_worker_);
     server_->setName("droplet-http-client-test");
     server_->setRecvTimeout(2000);
-    const auto dispatch = server_->getServletDispatch();
-    ASSERT_NE(dispatch, nullptr);
-    dispatch->addServlet("/echo", [this](auto request, auto response,
-                                         auto session) {
-      (void)session;
+    const auto router = server_->getRouter();
+    ASSERT_NE(router, nullptr);
+    router->any("/echo", [this](droplet::http::HttpContext &ctx) {
       request_count_.fetch_add(1, std::memory_order_acq_rel);
-      response->setHeader("Content-Type", "text/plain");
-      response->setBody(
-          std::string(droplet::http::HttpMethodToString(request->getMethod())) +
-          '|' + request->getQuery() + '|' + request->getBody() + '|' +
-          request->getHeader("host"));
-      return i32{0};
+      const auto &request = ctx.request();
+      ctx.text(HttpStatus::OK,
+               std::string(
+                   droplet::http::HttpMethodToString(request->getMethod())) +
+                   '|' + request->getQuery() + '|' + request->getBody() + '|' +
+                   request->getHeader("host"));
     });
-    dispatch->addServlet(
-        "/empty", [this](auto request, auto response, auto session) {
-          (void)request;
-          (void)session;
-          request_count_.fetch_add(1, std::memory_order_acq_rel);
-          response->setStatus(HttpStatus::OK);
-          return i32{0};
-        });
+    router->any("/empty", [this](droplet::http::HttpContext &ctx) {
+      request_count_.fetch_add(1, std::memory_order_acq_rel);
+      ctx.status(HttpStatus::OK);
+    });
 
     const auto bind_address = droplet::IPv4Address::Create("127.0.0.1", 0);
     ASSERT_NE(bind_address, nullptr);
@@ -78,7 +72,7 @@ protected:
 
   droplet::IOManager io_worker_{2, false, "http-client-io"};
   droplet::IOManager accept_worker_{1, false, "http-client-accept"};
-  droplet::http::HttpServer::Ptr server_;
+  droplet::http::HttpServer::ptr server_;
   u16 port_{};
   std::atomic<int> request_count_{0};
 };

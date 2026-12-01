@@ -21,8 +21,9 @@ namespace droplet::http {
 class DROPLET_API HttpSession : public SocketStream {
 public:
   using Ptr = std::shared_ptr<HttpSession>;
+  using ptr = Ptr;
 
-  explicit HttpSession(Socket::Ptr socket, bool owner = true);
+  explicit HttpSession(Socket::ptr socket, bool owner = true);
 
   /** @return 成功时返回请求；对端关闭、读取失败或协议错误时返回 nullptr。 */
   [[nodiscard]] HttpRequest::Ptr recvRequest();
@@ -30,6 +31,14 @@ public:
   /** @return >0 表示发送字节数，=0 表示连接关闭，<0 表示发送失败。 */
   int sendResponse(const HttpResponse::Ptr &response);
   int sendResponse(const HttpResponse &response);
+
+  /** @brief 流式发送 HTTP 响应头（不自动追加 Content-Length）。 */
+  bool sendResponseHeader(const HttpResponse &response);
+  bool sendResponseHeader(const HttpResponse::ptr &response);
+  /** @brief 按 HTTP/1.1 chunked 格式发送一个数据块；空数据直接返回 true。 */
+  bool writeChunk(std::string_view data);
+  /** @brief 发送 chunked 结束标记 0\r\n\r\n。 */
+  bool finishChunked();
 
   [[nodiscard]] HttpParseError getLastParseError() const noexcept {
     return last_parse_error_;

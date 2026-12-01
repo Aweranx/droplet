@@ -241,7 +241,7 @@ std::string Uri::toString() const {
   return stream.str();
 }
 
-IPAddress::Ptr Uri::createAddress() const {
+IPAddress::ptr Uri::createAddress() const {
   if (host_.empty()) {
     return nullptr;
   }

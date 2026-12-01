@@ -66,8 +66,6 @@ std::size_t CountOccurrences(std::string_view text, std::string_view needle) {
 TEST(HttpServerTest, DispatchesKeepAliveAndPipelinedRequests) {
   droplet::IOManager io_worker(2, false, "http-test-io");
   droplet::IOManager accept_worker(1, false, "http-test-accept");
-  io_worker.start();
-  accept_worker.start();
 
   auto server = std::make_shared<droplet::http::HttpServer>(
       true, &io_worker, &io_worker, &accept_worker);
@@ -83,24 +81,18 @@ TEST(HttpServerTest, DispatchesKeepAliveAndPipelinedRequests) {
     }
   };
 
-  const auto dispatch = server->getServletDispatch();
-  ASSERT_NE(dispatch, nullptr);
-  dispatch->addServlet(
-      "/hello", [&](auto request, auto response, auto session) {
-        (void)session;
-        response->setHeader("Content-Type", "text/plain");
-        response->setBody("hello " + request->getParam("name", "world"));
-        mark_handled();
-        return i32{0};
-      });
-  dispatch->addGlobServlet("/assets/*",
-                           [&](auto request, auto response, auto session) {
-                             (void)session;
-                             response->setHeader("Content-Type", "text/plain");
-                             response->setBody("asset " + request->getPath());
-                             mark_handled();
-                             return i32{0};
-                           });
+  const auto router = server->getRouter();
+  ASSERT_NE(router, nullptr);
+  router->get("/hello", [&](droplet::http::HttpContext &ctx) {
+    ctx.text(droplet::http::HttpStatus::OK,
+             "hello " + ctx.request()->getParam("name", "world"));
+    mark_handled();
+  });
+  router->get("/assets/*", [&](droplet::http::HttpContext &ctx) {
+    ctx.text(droplet::http::HttpStatus::OK,
+             "asset " + ctx.request()->getPath());
+    mark_handled();
+  });
 
   const auto bind_address = droplet::IPv4Address::Create("127.0.0.1", 0);
   ASSERT_NE(bind_address, nullptr);

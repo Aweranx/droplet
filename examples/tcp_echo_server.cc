@@ -1,8 +1,8 @@
 #include <droplet/scheduler/iomanager.h>
-#include <droplet/types.h>
 #include <droplet/socket/address.h>
 #include <droplet/stream/socket_stream.h>
 #include <droplet/tcpserver/tcp_server.h>
+#include <droplet/types.h>
 #include <pthread.h>
 #include <signal.h>
 
@@ -23,7 +23,7 @@ class EchoServer final : public droplet::TcpServer {
   using TcpServer::TcpServer;
 
  protected:
-  void handleClient(droplet::Socket::Ptr client) override {
+  void handleClient(droplet::Socket::ptr client) override {
     droplet::SocketStream stream(std::move(client));
     std::array<char, 4096> buffer{};
     while (true) {
@@ -73,8 +73,6 @@ int main(int argc, char** argv) {
 
   droplet::IOManager io_worker(2, false, "echo-io");
   droplet::IOManager accept_worker(1, false, "echo-accept");
-  io_worker.start();
-  accept_worker.start();
 
   auto server =
       std::make_shared<EchoServer>(&io_worker, &io_worker, &accept_worker);

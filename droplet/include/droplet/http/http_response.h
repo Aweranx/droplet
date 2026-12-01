@@ -20,6 +20,7 @@ namespace droplet::http {
 class DROPLET_API HttpResponse {
 public:
   using Ptr = std::shared_ptr<HttpResponse>;
+  using ptr = Ptr;
   using MapType = HttpMap;
 
   explicit HttpResponse(u8 version = 0x11, bool close = true);
@@ -75,6 +76,8 @@ public:
   /** @brief 根据 HTTP 版本和 Connection 头更新连接关闭语义。 */
   void initConnection();
 
+  std::ostream &dumpHeader(std::ostream &stream, bool include_content_length = false) const;
+  [[nodiscard]] std::string toHeaderString(bool include_content_length = false) const;
   std::ostream &dump(std::ostream &stream) const;
   [[nodiscard]] std::string toString() const;
 

@@ -1,5 +1,0 @@
-## pipeline
-httpsession继承自SocketStream，使用SocketStream的接口来接收httprequest，然后在recvRequest用httpparser解析request，然后返回HttpRequest指针。再Servlet给出response后使用sendResponse序列化response发送出去。
-
-## 从llama-server学到的经验
-request封装成task，然后把task加入到task_queue，task_queue用loop去将task解成具体任务扔去后台线程推理，后台线程将结果通过res_generator的next调用stream流式给到io线程封装为response发出。

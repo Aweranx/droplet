@@ -18,6 +18,7 @@ namespace droplet {
 class DROPLET_API Uri {
 public:
   using Ptr = std::shared_ptr<Uri>;
+  using ptr = Ptr;
 
   /** @return 解析成功的 URI；语法非法时返回 nullptr。 */
   [[nodiscard]] static Ptr Create(std::string_view text);
@@ -55,7 +56,7 @@ public:
   [[nodiscard]] std::string toString() const;
 
   /** @brief 解析主机并把 URI 端口写入返回的 IPAddress。 */
-  [[nodiscard]] IPAddress::Ptr createAddress() const;
+  [[nodiscard]] IPAddress::ptr createAddress() const;
 
 private:
   std::string scheme_;

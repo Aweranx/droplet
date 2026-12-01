@@ -2,6 +2,7 @@
 
 #include <droplet/socket/socket.h>
 #include <droplet/stream/stream.h>
+#include <droplet/utils/noncopyable.h>
 
 #include <cstddef>
 #include <memory>
@@ -10,36 +11,34 @@
 namespace droplet {
 
 /**
- * @brief 将 Socket 适配为 Stream 接口。
+ * @brief 将 Socket 适配为无缓冲 Stream 接口。
  *
- * SocketStream 不解析任何上层协议，只负责把 Socket 的字节收发映射为
- * Stream 的 read/write；HTTP、RPC 等协议可以在此基础上实现自己的会话类。
+ * SocketStream 不解析上层协议，也不维护内部粘包缓冲区；仅负责将 Socket 的
+ * 字节收发映射为 Stream::read/write（支持 ByteArray 的 iovec 零拷贝收发），
+ * 并按 owner_ 决定析构时是否关闭底层 Socket。
  */
-class DROPLET_API SocketStream : public Stream {
+class DROPLET_API SocketStream : public Stream, public Noncopyable {
  public:
-  using Ptr = std::shared_ptr<SocketStream>;
+  using ptr = std::shared_ptr<SocketStream>;
 
-  explicit SocketStream(Socket::Ptr socket, bool owner = true);
+  explicit SocketStream(Socket::ptr socket, bool owner = true);
   ~SocketStream() override;
 
-  SocketStream(const SocketStream&) = delete;
-  SocketStream& operator=(const SocketStream&) = delete;
-
   int read(void* buffer, std::size_t length) override;
-  int read(ByteArray::Ptr buffer, std::size_t length) override;
+  int read(ByteArray::ptr buffer, std::size_t length) override;
   int write(const void* buffer, std::size_t length) override;
-  int write(ByteArray::Ptr buffer, std::size_t length) override;
+  int write(ByteArray::ptr buffer, std::size_t length) override;
   void close() override;
 
   [[nodiscard]] bool isConnected() const noexcept;
-  [[nodiscard]] Socket::Ptr getSocket() const noexcept { return socket_; }
-  [[nodiscard]] Address::Ptr getRemoteAddress() const;
-  [[nodiscard]] Address::Ptr getLocalAddress() const;
+  [[nodiscard]] Socket::ptr getSocket() const noexcept { return socket_; }
+  [[nodiscard]] Address::ptr getRemoteAddress() const;
+  [[nodiscard]] Address::ptr getLocalAddress() const;
   [[nodiscard]] std::string getRemoteAddressString() const;
   [[nodiscard]] std::string getLocalAddressString() const;
 
  private:
-  Socket::Ptr socket_;
+  Socket::ptr socket_;
   bool owner_{true};
 };
 

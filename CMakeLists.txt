@@ -27,6 +27,7 @@ include(CMakePackageConfigHelpers)
 option(DROPLET_BUILD_EXAMPLES "Build examples" ON)
 option(DROPLET_BUILD_TESTS    "Build tests"    ON)
 option(DROPLET_BUILD_TOOLS    "Build tools"    ON)
+option(DROPLET_BUILD_GATEWAY  "Build LLM gateway" ON)
 
 # 对 Makefile/Ninja 等单配置生成器，在用户未指定时默认采用 Debug。
 # Visual Studio、Xcode 等多配置生成器通过 CMAKE_CONFIGURATION_TYPES 选择配置，不设置此项。
@@ -55,8 +56,11 @@ add_subdirectory(droplet)
 if(DROPLET_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
+if(DROPLET_BUILD_GATEWAY AND EXISTS "${PROJECT_SOURCE_DIR}/llm_gateway/CMakeLists.txt")
+    add_subdirectory(llm_gateway)
+endif()
 if(DROPLET_BUILD_TESTS)
-    # 启用 CTest，并注册 tests 目录中定义的测试用例。
+    # 启用 CTest，并注册 tests 目录中定义的测试用例（涵盖 droplet_test 与 llm_gateway_test）。
     enable_testing()
     add_subdirectory(tests)
 endif()

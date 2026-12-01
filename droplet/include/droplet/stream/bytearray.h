@@ -1,34 +1,35 @@
 #pragma once
 
-#include <droplet/types.h>
-
 #include <droplet/export.h>
+#include <droplet/types.h>
+#include <droplet/utils/noncopyable.h>
+#include <sys/uio.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <sys/uio.h>
 #include <vector>
 
 namespace droplet {
 
 /**
- * @brief 面向网络协议的二进制序列化缓冲区。
+ * @brief 面向网络协议与 RPC 的二进制序列化缓冲区。
  *
- * ByteArray 使用固定大小的链式内存块保存数据。当前位置既是写入位置，
- * 也是读取位置；写入后将位置设为 0 即可从头读取刚写入的数据。整数默认
- * 按大端序编码，也可以切换为小端序。链式块布局还能直接转换为 iovec，
- * 供 SocketStream 使用 scatter/gather I/O。
+ * ByteArray 使用固定大小的链式内存块保存数据，支持 O(1) 顺序追加/读取与零拷贝
+ * iovec 导出（供 SocketStream 执行 scatter/gather I/O）。
+ * - 整数默认按大端序（网络字节序）编码，可切换为小端序；
+ * - 变长整数采用 ZigZag + Varint 编码（兼容 Protobuf 风格）；
+ * - 当前游标 position_ 既是写入位置也是读取位置，写入后 setPosition(0) 即可从头读取。
  */
-class DROPLET_API ByteArray final {
+class DROPLET_API ByteArray final : public Noncopyable {
  public:
-  using Ptr = std::shared_ptr<ByteArray>;
+  using ptr = std::shared_ptr<ByteArray>;
 
-  /** @brief ByteArray 的一块连续存储空间。 */
+  /** @brief ByteArray 的单个定长内存块节点。 */
   struct Node {
     explicit Node(std::size_t size);
-    Node() noexcept;
+    Node() noexcept = default;
     ~Node();
 
     Node(const Node&) = delete;
@@ -42,11 +43,7 @@ class DROPLET_API ByteArray final {
   explicit ByteArray(std::size_t base_size = 4096);
   ~ByteArray();
 
-  ByteArray(const ByteArray&) = delete;
-  ByteArray& operator=(const ByteArray&) = delete;
-  ByteArray(ByteArray&&) = delete;
-  ByteArray& operator=(ByteArray&&) = delete;
-
+  // 定长整数（按当前字节序编码）
   void writeFint8(i8 value);
   void writeFuint8(u8 value);
   void writeFint16(i16 value);
@@ -56,14 +53,17 @@ class DROPLET_API ByteArray final {
   void writeFint64(i64 value);
   void writeFuint64(u64 value);
 
+  // 变长整数（有符号采用 ZigZag + Varint，无符号采用 Varint）
   void writeInt32(i32 value);
   void writeUint32(u32 value);
   void writeInt64(i64 value);
   void writeUint64(u64 value);
 
+  // 浮点数（IEEE-754 位模式按当前字节序编码）
   void writeFloat(float value);
   void writeDouble(double value);
 
+  // 字符串（定长前缀 / Varint 前缀 / 无长度前缀）
   void writeStringF16(const std::string& value);
   void writeStringF32(const std::string& value);
   void writeStringF64(const std::string& value);
@@ -92,14 +92,14 @@ class DROPLET_API ByteArray final {
   [[nodiscard]] std::string readStringF64();
   [[nodiscard]] std::string readStringVint();
 
-  /** @brief 清空有效数据，但保留第一块内存。 */
+  /** @brief 清空有效数据并释放多余节点，仅保留首块内存。 */
   void clear() noexcept;
 
-  /** @brief 从当前位置写入原始字节。 */
+  /** @brief 从当前游标写入原始字节并推进 position_。 */
   void write(const void* buffer, std::size_t size);
-  /** @brief 从当前位置读取原始字节；数据不足时抛出 std::out_of_range。 */
+  /** @brief 从当前游标读取原始字节并推进 position_；不足时抛 std::out_of_range。 */
   void read(void* buffer, std::size_t size);
-  /** @brief 从指定位置读取原始字节，不改变当前位置。 */
+  /** @brief 从指定偏移读取原始字节，不改变当前 position_。 */
   void read(void* buffer, std::size_t size, std::size_t position) const;
 
   [[nodiscard]] std::size_t getPosition() const noexcept { return position_; }
@@ -117,27 +117,24 @@ class DROPLET_API ByteArray final {
   [[nodiscard]] bool isLittleEndian() const noexcept { return little_endian_; }
   void setIsLittleEndian(bool value) noexcept { little_endian_ = value; }
 
-  /** @brief 将 [position, size) 转换为字符串或十六进制字符串。 */
+  /** @brief 将可读区间 [position_, size_) 导出为字符串或十六进制转储。 */
   [[nodiscard]] std::string toString() const;
   [[nodiscard]] std::string toHexString() const;
 
-  /** @brief 获取当前可读区域的 scatter/gather 缓冲区。 */
-  [[nodiscard]] u64 getReadBuffers(
-      std::vector<iovec>& buffers,
-      u64 length = UINT64_MAX) const;
-  /** @brief 从指定位置获取可读区域的 scatter/gather 缓冲区。 */
-  [[nodiscard]] u64 getReadBuffers(
-      std::vector<iovec>& buffers, u64 length,
-      u64 position) const;
-  /** @brief 获取当前可写区域的 scatter/gather 缓冲区，并按需扩容。 */
-  [[nodiscard]] u64 getWriteBuffers(
-      std::vector<iovec>& buffers, u64 length);
+  /** @brief 导出当前可读区域的 scatter/gather iovec，不改变游标。 */
+  [[nodiscard]] u64 getReadBuffers(std::vector<iovec>& buffers,
+                                   u64 length = INVALID64) const;
+  /** @brief 从指定位置导出可读区域的 scatter/gather iovec，不改变游标。 */
+  [[nodiscard]] u64 getReadBuffers(std::vector<iovec>& buffers, u64 length,
+                                   u64 position) const;
+  /** @brief 导出当前可写区域的 scatter/gather iovec 并按需扩容，不改变游标。 */
+  [[nodiscard]] u64 getWriteBuffers(std::vector<iovec>& buffers, u64 length);
 
  private:
-  template <class T>
+  template <typename T>
   void writeFixed(T value);
 
-  template <class T>
+  template <typename T>
   [[nodiscard]] T readFixed();
 
   void addCapacity(std::size_t size);
@@ -149,6 +146,7 @@ class DROPLET_API ByteArray final {
     return capacity_ - position_;
   }
 
+ private:
   std::size_t base_size_;
   std::size_t position_{0};
   std::size_t capacity_{0};

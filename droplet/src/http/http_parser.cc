@@ -397,7 +397,10 @@ void HttpResponseParser::reset(HttpMethod request_method) {
   error_message_.clear();
   content_length_ = 0;
   chunked_ = false;
+  has_content_length_ = false;
+  no_body_ = false;
   close_delimited_ = false;
+  header_finished_ = false;
   finished_ = false;
 }
 
@@ -707,6 +710,325 @@ void HttpResponseParser::setError(HttpParseError error, std::string message) {
   error_ = error;
   error_message_ = std::move(message);
   finished_ = false;
+}
+
+
+std::size_t HttpResponseParser::parseHeader(std::string_view input) {
+  if (header_finished_ || hasError()) {
+    return 0;
+  }
+  const std::size_t header_end = input.find("\r\n\r\n");
+  if (header_end == std::string_view::npos) {
+    if (input.size() > kMaxHeaderSize) {
+      setError(HttpParseError::HEADER_TOO_LARGE,
+               "HTTP response headers exceed the configured limit");
+    }
+    return 0;
+  }
+
+  const std::size_t header_size = header_end + 4;
+  if (header_size > kMaxHeaderSize) {
+    setError(HttpParseError::HEADER_TOO_LARGE,
+             "HTTP response headers exceed the configured limit");
+    return 0;
+  }
+
+  const std::size_t status_line_end = input.find("\r\n");
+  if (status_line_end == std::string_view::npos ||
+      status_line_end > header_end) {
+    setError(HttpParseError::INVALID_STATUS, "HTTP status line is incomplete");
+    return 0;
+  }
+  const std::string_view status_line = input.substr(0, status_line_end);
+  if (status_line.size() < 12 || status_line[8] != ' ') {
+    setError(HttpParseError::INVALID_STATUS,
+             "HTTP status line must contain version and status code");
+    return 0;
+  }
+
+  u8 version = 0;
+  if (status_line.substr(0, 8) == "HTTP/1.1") {
+    version = 0x11;
+  } else if (status_line.substr(0, 8) == "HTTP/1.0") {
+    version = 0x10;
+  } else {
+    setError(HttpParseError::INVALID_VERSION,
+             "only HTTP/1.0 and HTTP/1.1 responses are supported");
+    return 0;
+  }
+
+  const std::size_t reason_begin = status_line.find(' ', 9);
+  const std::string_view status_text = status_line.substr(
+      9, reason_begin == std::string_view::npos ? status_line.size() - 9
+                                                : reason_begin - 9);
+  if (status_text.size() != 3) {
+    setError(HttpParseError::INVALID_STATUS,
+             "HTTP status code must contain exactly three digits");
+    return 0;
+  }
+  u16 status = 0;
+  const auto [status_pos, status_ec] = std::from_chars(
+      status_text.data(), status_text.data() + status_text.size(), status);
+  if (status_ec != std::errc{} ||
+      status_pos != status_text.data() + status_text.size() || status < 100 ||
+      status > 999) {
+    setError(HttpParseError::INVALID_STATUS, "invalid HTTP status code");
+    return 0;
+  }
+  const std::string_view reason = reason_begin == std::string_view::npos
+                                      ? std::string_view{}
+                                      : status_line.substr(reason_begin + 1);
+  if (!IsValidHeaderValue(reason)) {
+    setError(HttpParseError::INVALID_STATUS,
+             "HTTP reason phrase contains an invalid character");
+    return 0;
+  }
+
+  auto response = std::make_shared<HttpResponse>(version, version <= 0x10);
+  response->setStatus(static_cast<HttpStatus>(status));
+  response->setReason(std::string(reason));
+
+  bool content_length_seen = false;
+  bool transfer_encoding_seen = false;
+  bool connection_seen = false;
+  u64 parsed_content_length = 0;
+  std::string transfer_encoding;
+  std::string connection_header;
+  std::size_t line_begin = status_line_end + 2;
+  while (line_begin < header_end) {
+    const std::size_t line_end = input.find("\r\n", line_begin);
+    if (line_end == std::string_view::npos || line_end > header_end) {
+      setError(HttpParseError::INVALID_HEADER,
+               "HTTP response header line is not terminated with CRLF");
+      return 0;
+    }
+    const std::string_view line =
+        input.substr(line_begin, line_end - line_begin);
+    if (line.empty() || line.front() == ' ' || line.front() == '\t') {
+      setError(HttpParseError::INVALID_HEADER,
+               "empty or folded HTTP header line is not supported");
+      return 0;
+    }
+    const std::size_t separator = line.find(':');
+    if (separator == std::string_view::npos) {
+      setError(HttpParseError::INVALID_HEADER,
+               "HTTP response header line is missing ':'");
+      return 0;
+    }
+    const std::string_view name = line.substr(0, separator);
+    const std::string_view value =
+        TrimOptionalWhitespace(line.substr(separator + 1));
+    if (!IsValidHeaderName(name) || !IsValidHeaderValue(value)) {
+      setError(HttpParseError::INVALID_HEADER,
+               "HTTP response header contains an invalid name or value");
+      return 0;
+    }
+
+    if (CaseInsensitiveEqual(name, "content-length")) {
+      u64 current_length = 0;
+      if (!ParseContentLength(value, current_length)) {
+        setError(HttpParseError::INVALID_CONTENT_LENGTH,
+                 "invalid HTTP response Content-Length");
+        return 0;
+      }
+      if (content_length_seen && parsed_content_length != current_length) {
+        setError(HttpParseError::INVALID_CONTENT_LENGTH,
+                 "conflicting HTTP response Content-Length values");
+        return 0;
+      }
+      content_length_seen = true;
+      parsed_content_length = current_length;
+      response->setHeader(std::string(name), std::string(value));
+    } else if (CaseInsensitiveEqual(name, "transfer-encoding")) {
+      transfer_encoding_seen = true;
+      if (!transfer_encoding.empty()) {
+        transfer_encoding.append(", ");
+      }
+      transfer_encoding.append(value);
+      response->setHeader(std::string(name), transfer_encoding);
+    } else if (CaseInsensitiveEqual(name, "connection")) {
+      connection_seen = true;
+      if (!connection_header.empty()) {
+        connection_header.append(", ");
+      }
+      connection_header.append(value);
+      response->setHeader(std::string(name), connection_header);
+    } else if (CaseInsensitiveEqual(name, "set-cookie")) {
+      response->setHeader(std::string(name), std::string(value));
+    } else {
+      response->setHeader(std::string(name), std::string(value));
+    }
+    line_begin = line_end + 2;
+  }
+
+  if (connection_seen) {
+    response->initConnection();
+  }
+
+  const bool response_has_no_body =
+      request_method_ == HttpMethod::HEAD || (status >= 100 && status < 200) ||
+      status == 204 || status == 304;
+  no_body_ = response_has_no_body;
+
+  if (response_has_no_body) {
+    chunked_ = false;
+    has_content_length_ = false;
+    close_delimited_ = false;
+    content_length_ = 0;
+    finished_ = true;
+  } else if (transfer_encoding_seen) {
+    if (!CaseInsensitiveEqual(TrimOptionalWhitespace(transfer_encoding),
+                              "chunked")) {
+      setError(HttpParseError::UNSUPPORTED_TRANSFER_ENCODING,
+               "only chunked Transfer-Encoding is supported");
+      return 0;
+    }
+    chunked_ = true;
+    has_content_length_ = false;
+    close_delimited_ = false;
+    content_length_ = 0;
+  } else if (content_length_seen) {
+    chunked_ = false;
+    has_content_length_ = true;
+    close_delimited_ = false;
+    content_length_ = parsed_content_length;
+    if (parsed_content_length == 0) {
+      finished_ = true;
+    }
+  } else {
+    chunked_ = false;
+    has_content_length_ = false;
+    close_delimited_ = true;
+    content_length_ = 0;
+    response->setClose(true);
+  }
+
+  data_ = std::move(response);
+  header_finished_ = true;
+  return header_size;
+}
+
+void ChunkedDecoder::reset() noexcept {
+  state_ = State::SIZE_LINE;
+  error_ = HttpParseError::NONE;
+  error_message_.clear();
+  remaining_chunk_bytes_ = 0;
+  total_decoded_ = 0;
+  trailers_bytes_ = 0;
+}
+
+void ChunkedDecoder::setError(HttpParseError error, std::string message) {
+  error_ = error;
+  error_message_ = std::move(message);
+  state_ = State::ERROR;
+}
+
+std::size_t ChunkedDecoder::decode(std::string_view input,
+                                   std::string &output) {
+  std::size_t pos = 0;
+  while (pos < input.size() && state_ != State::FINISHED &&
+         state_ != State::ERROR) {
+    switch (state_) {
+    case State::SIZE_LINE: {
+      const std::size_t line_end = input.find("\r\n", pos);
+      if (line_end == std::string_view::npos) {
+        if (input.size() - pos > kMaxHeaderSize) {
+          setError(HttpParseError::INVALID_CHUNK_SIZE,
+                   "HTTP chunk size line exceeds limit");
+        }
+        return pos;
+      }
+      const std::string_view size_line = input.substr(pos, line_end - pos);
+      u64 chunk_size = 0;
+      if (!ParseChunkSize(size_line, chunk_size)) {
+        setError(HttpParseError::INVALID_CHUNK_SIZE,
+                 "invalid HTTP chunk size line");
+        return pos;
+      }
+      pos = line_end + 2;
+      if (chunk_size == 0) {
+        state_ = State::TRAILERS;
+        trailers_bytes_ = 0;
+      } else {
+        if (chunk_size > max_body_size_ - total_decoded_) {
+          setError(HttpParseError::BODY_TOO_LARGE,
+                   "HTTP chunked body exceeds max body size");
+          return pos;
+        }
+        remaining_chunk_bytes_ = chunk_size;
+        state_ = State::DATA;
+      }
+      break;
+    }
+    case State::DATA: {
+      const std::size_t avail = input.size() - pos;
+      const std::size_t take =
+          static_cast<std::size_t>(std::min<u64>(remaining_chunk_bytes_, avail));
+      output.append(input.substr(pos, take));
+      pos += take;
+      remaining_chunk_bytes_ -= take;
+      total_decoded_ += take;
+      if (remaining_chunk_bytes_ == 0) {
+        state_ = State::DATA_CRLF;
+      }
+      break;
+    }
+    case State::DATA_CRLF: {
+      if (input.size() - pos < 2) {
+        return pos;
+      }
+      if (input.substr(pos, 2) != "\r\n") {
+        setError(HttpParseError::INVALID_CHUNK_SIZE,
+                 "HTTP chunk data is not followed by CRLF");
+        return pos;
+      }
+      pos += 2;
+      state_ = State::SIZE_LINE;
+      break;
+    }
+    case State::TRAILERS: {
+      const std::size_t line_end = input.find("\r\n", pos);
+      if (line_end == std::string_view::npos) {
+        if (trailers_bytes_ + (input.size() - pos) > kMaxHeaderSize) {
+          setError(HttpParseError::HEADER_TOO_LARGE,
+                   "HTTP trailers exceed the configured limit");
+        }
+        return pos;
+      }
+      const std::string_view trailer = input.substr(pos, line_end - pos);
+      trailers_bytes_ += (line_end - pos) + 2;
+      if (trailers_bytes_ > kMaxHeaderSize) {
+        setError(HttpParseError::HEADER_TOO_LARGE,
+                 "HTTP trailers exceed the configured limit");
+        return pos;
+      }
+      pos = line_end + 2;
+      if (trailer.empty()) {
+        state_ = State::FINISHED;
+        return pos;
+      }
+      const std::size_t sep = trailer.find(':');
+      if (sep == std::string_view::npos) {
+        setError(HttpParseError::INVALID_HEADER,
+                 "HTTP trailer line is missing ':'");
+        return pos;
+      }
+      const std::string_view name = trailer.substr(0, sep);
+      const std::string_view value =
+          TrimOptionalWhitespace(trailer.substr(sep + 1));
+      if (!IsValidHeaderName(name) || !IsValidHeaderValue(value)) {
+        setError(HttpParseError::INVALID_HEADER,
+                 "HTTP trailer contains an invalid name or value");
+        return pos;
+      }
+      break;
+    }
+    case State::FINISHED:
+    case State::ERROR:
+      return pos;
+    }
+  }
+  return pos;
 }
 
 const char *HttpParseErrorToString(HttpParseError error) noexcept {

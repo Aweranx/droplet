@@ -1,107 +1,187 @@
-#include <droplet/http/http_server.h>
-#include <droplet/scheduler/iomanager.h>
-#include <droplet/socket/address.h>
-#include <droplet/types.h>
-
-#include <pthread.h>
-#include <signal.h>
-
-#include <charconv>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
-#include <cstdio>
+#include <iostream>
 #include <memory>
-#include <print>
 #include <string>
-#include <string_view>
-#include <system_error>
+#include <vector>
+
+#include <unistd.h>
+
+#include "droplet/http/http_server.h"
+#include "droplet/http/router.h"
+#include "droplet/logger/log.h"
+#include "droplet/scheduler/iomanager.h"
+#include "droplet/socket/address.h"
 
 namespace {
 
-bool ParsePort(std::string_view text, u16 &port) {
-  unsigned int value = 0;
-  const auto [end, error] =
-      std::from_chars(text.data(), text.data() + text.size(), value);
-  if (error != std::errc{} || end != text.data() + text.size() ||
-      value > 65535) {
-    return false;
-  }
-  port = static_cast<u16>(value);
-  return true;
+using droplet::Address;
+using droplet::IOManager;
+using droplet::IPAddress;
+using droplet::http::HttpContext;
+using droplet::http::HttpMethod;
+using droplet::http::HttpServer;
+using droplet::http::HttpStatus;
+
+auto g_logger = DROPLET_LOG_ROOT();
+
+void RegisterRoutes(const HttpServer::ptr& server) {
+  auto router = server->getRouter();
+
+  // FOCUSPOINT: 洋葱模型中间件——在 ctx.next() 前后分别记录请求耗时与响应状态。
+  router->use([](HttpContext& ctx) {
+    const auto start = std::chrono::steady_clock::now();
+    ctx.next();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+
+    DROPLET_LOG_INFO(g_logger)
+        << droplet::http::HttpMethodToString(ctx.request()->getMethod()) << ' '
+        << ctx.request()->getPath() << " -> "
+        << static_cast<int>(ctx.response()->getStatus()) << " (" << elapsed_ms
+        << " ms" << (ctx.isStreamStarted() ? ", stream" : "") << ')';
+  });
+
+  // 首页：列出可用端点
+  router->get("/", [](HttpContext& ctx) {
+    ctx.text(HttpStatus::OK,
+             "droplet HTTP/1.1 streaming server\n"
+             "Endpoints:\n"
+             "  GET  /hello?name=droplet\n"
+             "  GET  /users/:id\n"
+             "  POST /echo\n"
+             "  GET  /stream\n"
+             "  POST /v1/chat/completions\n");
+  });
+
+  // 普通文本响应 + Query 参数
+  router->get("/hello", [](HttpContext& ctx) {
+    const std::string name = ctx.request()->getParam("name", "world");
+    ctx.text(HttpStatus::OK, "hello, " + name + "\n");
+  });
+
+  // 路径参数 + JSON 响应
+  router->get("/users/:id", [](HttpContext& ctx) {
+    const std::string id = ctx.param("id", "unknown");
+    ctx.json(HttpStatus::OK,
+             "{\"id\":\"" + id + "\",\"service\":\"droplet\"}\n");
+  });
+
+  // 回显请求体
+  router->post("/echo", [](HttpContext& ctx) {
+    ctx.text(HttpStatus::OK, ctx.request()->getBody());
+  });
+
+  // FOCUSPOINT: 流式 SSE 响应（模拟 LLM Token 逐帧推送）。
+  // ::usleep 会被 hook 接管为协程定时挂起，不会阻塞 IOManager 工作线程。
+  auto sse_handler = [](HttpContext& ctx) {
+    if (!ctx.startStream(HttpStatus::OK, "text/event-stream; charset=utf-8")) {
+      return;
+    }
+
+    const std::vector<std::string> tokens = {
+        "Hello", " from", " droplet", " C++23", " streaming", " HTTP!"};
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      const std::string chunk =
+          "{\"index\":" + std::to_string(i) +
+          ",\"delta\":{\"content\":\"" + tokens[i] + "\"}}";
+      if (!ctx.writeSseData(chunk)) {
+        // 下游已断开，立即停止生成。
+        return;
+      }
+      ::usleep(120 * 1000);
+    }
+
+    if (ctx.writeSseData("[DONE]")) {
+      (void)ctx.finishStream();
+    }
+  };
+
+  router->get("/stream", sse_handler);
+  router->post("/v1/chat/completions", sse_handler);
 }
 
-} // namespace
+}  // namespace
 
-int main(int argc, char **argv) {
-  u16 port = 8080;
-  if (argc > 2 || (argc == 2 && !ParsePort(argv[1], port))) {
-    std::println(stderr, "usage: {} [port]", argv[0]);
+int main(int argc, char** argv) {
+  std::string host = "127.0.0.1";
+  std::uint16_t port = 8080;
+
+  if (argc >= 2) {
+    host = argv[1];
+  }
+  if (argc >= 3) {
+    try {
+      const int parsed = std::stoi(argv[2]);
+      if (parsed <= 0 || parsed > 65535) {
+        std::cerr << "invalid port: " << argv[2] << '\n';
+        return 1;
+      }
+      port = static_cast<std::uint16_t>(parsed);
+    } catch (const std::exception&) {
+      std::cerr << "invalid port: " << argv[2] << '\n';
+      return 1;
+    }
+  }
+
+  // 在启动调度线程前屏蔽 SIGINT / SIGTERM / SIGPIPE，由主线程 sigwait 统一优雅退出。
+  sigset_t wait_set;
+  sigemptyset(&wait_set);
+  sigaddset(&wait_set, SIGINT);
+  sigaddset(&wait_set, SIGTERM);
+  sigaddset(&wait_set, SIGPIPE);
+  if (pthread_sigmask(SIG_BLOCK, &wait_set, nullptr) != 0) {
+    std::cerr << "pthread_sigmask failed\n";
     return 1;
   }
 
-  sigset_t signals;
-  ::sigemptyset(&signals);
-  ::sigaddset(&signals, SIGINT);
-  ::sigaddset(&signals, SIGTERM);
-  if (::pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
-    std::println(stderr, "failed to block SIGINT/SIGTERM");
+  Address::ptr addr = IPAddress::Create(host.c_str(), port);
+  if (!addr) {
+    std::cerr << "failed to create address for " << host << ':' << port << '\n';
     return 1;
   }
 
-  droplet::IOManager io_worker(2, false, "http-io");
-  droplet::IOManager accept_worker(1, false, "http-accept");
-  io_worker.start();
-  accept_worker.start();
+  // IOManager 构造时自动启动工作线程并开启 hook，无需手动调用 start()。
+  IOManager io_worker(2, false, "http_io");
+  IOManager accept_worker(1, false, "http_accept");
 
-  auto server = std::make_shared<droplet::http::HttpServer>(
-      true, &io_worker, &io_worker, &accept_worker);
-  server->setName("droplet-http/0.1.0");
-  const auto dispatch = server->getServletDispatch();
+  auto server = std::make_shared<HttpServer>(true, &io_worker, &io_worker,
+                                             &accept_worker);
+  server->setName("droplet-http-example");
+  RegisterRoutes(server);
 
-  dispatch->addServlet("/", [](auto request, auto response, auto session) {
-    (void)request;
-    (void)session;
-    response->setHeader("Content-Type", "text/plain; charset=utf-8");
-    response->setBody("droplet HTTP server\nTry /hello?name=your-name\n");
-    return i32{0};
-  });
-  dispatch->addServlet("/hello", [](auto request, auto response, auto session) {
-    (void)session;
-    response->setHeader("Content-Type", "text/plain; charset=utf-8");
-    response->setBody("hello, " + request->getParam("name", "world") + "!\n");
-    return i32{0};
-  });
-  dispatch->addGlobServlet(
-      "/api/*", [](auto request, auto response, auto session) {
-        (void)session;
-        response->setHeader("Content-Type", "text/plain; charset=utf-8");
-        response->setBody("matched glob route: " + request->getPath() + "\n");
-        return i32{0};
-      });
-
-  const auto address = droplet::IPv4Address::Create("0.0.0.0", port);
-  if (!address || !server->bind(address) || !server->start()) {
-    std::println(stderr, "failed to start HTTP server on port {}", port);
-    server->stop();
-    accept_worker.stop();
-    io_worker.stop();
+  if (!server->bind(addr)) {
+    std::cerr << "failed to bind " << addr->toString() << '\n';
     return 1;
   }
 
-  const auto listeners = server->getSockets();
-  const auto local =
-      listeners.empty() ? nullptr : listeners.front()->getLocalAddress();
-  const auto local_ip = std::dynamic_pointer_cast<droplet::IPAddress>(local);
-  const u32 actual_port = local_ip ? local_ip->getPort() : port;
-  std::println("HTTP server listening on {}",
-               local ? local->toString() : address->toString());
-  std::println("Try: curl 'http://127.0.0.1:{}/hello?name=droplet'",
-               actual_port);
-  std::println("Press Ctrl-C to stop.");
+  if (!server->start()) {
+    std::cerr << "failed to start HttpServer\n";
+    return 1;
+  }
 
-  int signal = 0;
-  (void)::sigwait(&signals, &signal);
+  std::cout << "HttpServer listening on http://" << addr->toString() << '\n'
+            << "Try:\n"
+            << "  curl http://" << addr->toString() << "/hello?name=droplet\n"
+            << "  curl http://" << addr->toString() << "/users/42\n"
+            << "  curl -X POST http://" << addr->toString()
+            << "/echo -d 'hello'\n"
+            << "  curl -N http://" << addr->toString() << "/stream\n"
+            << "Press Ctrl+C to stop.\n";
+
+  int sig = 0;
+  while (sigwait(&wait_set, &sig) == 0) {
+    if (sig == SIGINT || sig == SIGTERM) {
+      break;
+    }
+  }
+
+  std::cout << "\nShutting down HttpServer...\n";
   server->stop();
-  accept_worker.stop();
   io_worker.stop();
+  accept_worker.stop();
   return 0;
 }

@@ -10,9 +10,9 @@
 namespace {
 
 struct ConnectedSockets {
-  droplet::Socket::Ptr listener;
-  droplet::Socket::Ptr client;
-  droplet::Socket::Ptr server;
+  droplet::Socket::ptr listener;
+  droplet::Socket::ptr client;
+  droplet::Socket::ptr server;
 };
 
 ConnectedSockets MakeConnectedSockets() {

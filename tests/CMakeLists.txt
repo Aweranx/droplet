@@ -61,5 +61,8 @@ foreach(TEST_SOURCE IN LISTS DROPLET_TEST_SOURCES)
     add_test(NAME "${TEST_NAME}" COMMAND "${TEST_NAME}")
 endforeach()
 
-# GoogleTest 用例统一放在 tests/gtest，并通过独立的 CMake 逻辑自动收集。
-add_subdirectory(gtest)
+# GoogleTest 用例按模块分目录存放，并通过各自的 CMake 逻辑自动收集。
+add_subdirectory(droplet_test)
+if(TARGET llm_gateway_core)
+    add_subdirectory(llm_gateway_test)
+endif()

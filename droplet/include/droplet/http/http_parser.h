@@ -38,6 +38,7 @@ enum class HttpParseError : u8 {
 class DROPLET_API HttpRequestParser {
 public:
   using Ptr = std::shared_ptr<HttpRequestParser>;
+  using ptr = Ptr;
 
   static constexpr std::size_t kDefaultBufferSize = 4 * 1024;
   static constexpr std::size_t kMaxHeaderSize = 64 * 1024;
@@ -94,6 +95,7 @@ private:
 class DROPLET_API HttpResponseParser {
 public:
   using Ptr = std::shared_ptr<HttpResponseParser>;
+  using ptr = Ptr;
 
   static constexpr std::size_t kDefaultBufferSize = 4 * 1024;
   static constexpr std::size_t kMaxHeaderSize = 64 * 1024;
@@ -103,8 +105,13 @@ public:
 
   std::size_t execute(char *data, std::size_t length, bool eof = false);
   std::size_t execute(std::string_view data, bool eof = false);
+  /** @brief 仅增量解析响应行与响应头（不等 Body），供流式客户端使用。 */
+  std::size_t parseHeader(std::string_view data);
 
   [[nodiscard]] bool isFinished() const noexcept { return finished_; }
+  [[nodiscard]] bool isHeaderFinished() const noexcept { return header_finished_; }
+  [[nodiscard]] bool hasContentLength() const noexcept { return has_content_length_; }
+  [[nodiscard]] bool hasNoBody() const noexcept { return no_body_; }
   [[nodiscard]] bool hasError() const noexcept {
     return error_ != HttpParseError::NONE;
   }
@@ -144,8 +151,66 @@ private:
   std::string error_message_;
   u64 content_length_{0};
   bool chunked_{false};
+  bool has_content_length_{false};
+  bool no_body_{false};
   bool close_delimited_{false};
+  bool header_finished_{false};
   bool finished_{false};
+};
+
+/**
+ * @brief 增量式 HTTP/1.1 Chunked 传输编码解码器。
+ *
+ * 面向 SSE / 流式反向代理：允许按任意 TCP 分片喂入字节，实时产出解码后的
+ * chunk 载荷；遇到结束块 0\r\n...\r\n 后标记 isFinished() 为 true。
+ */
+class DROPLET_API ChunkedDecoder final {
+public:
+  static constexpr std::size_t kMaxHeaderSize = 64 * 1024;
+  static constexpr std::size_t kMaxBodySize = 64 * 1024 * 1024;
+
+  explicit ChunkedDecoder(std::size_t max_body_size = kMaxBodySize) noexcept
+      : max_body_size_(max_body_size) {}
+
+  /**
+   * @brief 消费输入片段并将解码出的载荷追加到 output。
+   * @return 本次消费的输入字节数；未消费的半包字节应由调用方保留至下次拼入。
+   */
+  std::size_t decode(std::string_view input, std::string &output);
+
+  [[nodiscard]] bool isFinished() const noexcept {
+    return state_ == State::FINISHED;
+  }
+  [[nodiscard]] bool hasError() const noexcept {
+    return error_ != HttpParseError::NONE;
+  }
+  [[nodiscard]] HttpParseError getError() const noexcept { return error_; }
+  [[nodiscard]] const std::string &getErrorMessage() const noexcept {
+    return error_message_;
+  }
+  [[nodiscard]] u64 getTotalDecoded() const noexcept { return total_decoded_; }
+
+  void reset() noexcept;
+
+private:
+  enum class State : u8 {
+    SIZE_LINE = 0,
+    DATA,
+    DATA_CRLF,
+    TRAILERS,
+    FINISHED,
+    ERROR,
+  };
+
+  void setError(HttpParseError error, std::string message);
+
+  State state_{State::SIZE_LINE};
+  HttpParseError error_{HttpParseError::NONE};
+  std::string error_message_;
+  std::size_t max_body_size_{kMaxBodySize};
+  u64 remaining_chunk_bytes_{0};
+  u64 total_decoded_{0};
+  std::size_t trailers_bytes_{0};
 };
 
 [[nodiscard]] DROPLET_API const char *

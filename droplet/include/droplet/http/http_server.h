@@ -1,7 +1,7 @@
 #pragma once
 
 #include <droplet/export.h>
-#include <droplet/http/servlet.h>
+#include <droplet/http/router.h>
 #include <droplet/tcpserver/tcp_server.h>
 
 #include <atomic>
@@ -10,10 +10,10 @@
 
 namespace droplet::http {
 
-/** @brief 把 TcpServer、HttpSession 和 ServletDispatch 组合成 HTTP 服务端。 */
+/** @brief 把 TcpServer、HttpSession 和 HttpRouter 组合成 HTTP/1.1 服务端。 */
 class DROPLET_API HttpServer final : public TcpServer {
 public:
-  using Ptr = std::shared_ptr<HttpServer>;
+  using ptr = std::shared_ptr<HttpServer>;
 
   explicit HttpServer(bool keep_alive = false,
                       IOManager *worker = IOManager::GetThis(),
@@ -27,17 +27,16 @@ public:
     keep_alive_.store(value, std::memory_order_release);
   }
 
-  [[nodiscard]] ServletDispatch::Ptr getServletDispatch() const;
-  void setServletDispatch(ServletDispatch::Ptr dispatch);
-  void setName(std::string name) override;
+  [[nodiscard]] HttpRouter::ptr getRouter() const;
+  void setRouter(HttpRouter::ptr router);
 
 protected:
-  void handleClient(Socket::Ptr client) override;
+  void handleClient(Socket::ptr client) override;
 
 private:
   std::atomic<bool> keep_alive_{false};
-  mutable std::shared_mutex dispatch_mutex_;
-  ServletDispatch::Ptr dispatch_;
+  mutable std::shared_mutex router_mutex_;
+  HttpRouter::ptr router_;
 };
 
 } // namespace droplet::http

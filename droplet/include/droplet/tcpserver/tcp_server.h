@@ -1,11 +1,10 @@
 #pragma once
 
-#include <droplet/types.h>
-
 #include <droplet/export.h>
 #include <droplet/scheduler/iomanager.h>
 #include <droplet/socket/address.h>
 #include <droplet/socket/socket.h>
+#include <droplet/types.h>
 #include <droplet/utils/noncopyable.h>
 
 #include <atomic>
@@ -18,16 +17,16 @@
 namespace droplet {
 
 /**
- * @brief 基于 Socket 和 IOManager 的通用 TCP 服务器。
+ * @brief 基于 Socket 和 IOManager 的通用 TCP 服务器基类。
  *
- * accept_worker 负责监听连接，io_worker 负责执行 handleClient；worker
- * 预留给派生服务器调度耗时业务。三个 IOManager 均由调用方管理生命周期，
- * 必须比 TcpServer 上的调度任务存活更久。
+ * accept_worker 负责监听与 accept 新连接，io_worker 负责执行 handleClient，
+ * worker 预留给派生服务器调度独立业务。三个 IOManager 均由调用方管理生命周期，
+ * 必须比 TcpServer 上的全部在途任务存活更久。
  */
 class DROPLET_API TcpServer : public std::enable_shared_from_this<TcpServer>,
                               public Noncopyable {
  public:
-  using Ptr = std::shared_ptr<TcpServer>;
+  using ptr = std::shared_ptr<TcpServer>;
 
   static constexpr u64 kDefaultRecvTimeoutMs = 120'000;
 
@@ -36,24 +35,24 @@ class DROPLET_API TcpServer : public std::enable_shared_from_this<TcpServer>,
                      IOManager* accept_worker = IOManager::GetThis());
   virtual ~TcpServer();
 
-  /** @brief 绑定并监听一个地址。 */
-  virtual bool bind(const Address::Ptr& address);
+  /** @brief 绑定并监听单个地址。 */
+  virtual bool bind(const Address::ptr& address);
 
   /**
-   * @brief 以全有或全无的方式绑定多个地址。
-   * @param[in] addresses 要监听的地址。
-   * @param[out] failures 绑定或监听失败的地址。
+   * @brief 以全有或全无（all-or-nothing）方式绑定并监听多个地址。
+   * @param[in] addresses 待监听地址列表。
+   * @param[out] failures 绑定或监听失败的地址列表。
    */
-  virtual bool bind(const std::vector<Address::Ptr>& addresses,
-                    std::vector<Address::Ptr>& failures);
+  virtual bool bind(const std::vector<Address::ptr>& addresses,
+                    std::vector<Address::ptr>& failures);
 
-  /** @brief 启动每个监听 socket 的 accept 协程；重复调用是幂等的。 */
+  /** @brief 为每个监听 socket 启动 accept 协程；重复调用幂等。 */
   virtual bool start();
 
   /**
-   * @brief 停止接收新连接并关闭监听 socket；重复调用是幂等的。
+   * @brief 停止接收新连接并关闭所有监听 socket；重复调用幂等。
    *
-   * 已经交给 handleClient 的连接由派生类决定何时关闭。
+   * 已分发至 handleClient 的存量连接由派生类决定生命周期。
    */
   virtual void stop();
 
@@ -73,21 +72,21 @@ class DROPLET_API TcpServer : public std::enable_shared_from_this<TcpServer>,
   }
   [[nodiscard]] bool isStopped() const noexcept { return isStop(); }
 
-  [[nodiscard]] std::vector<Socket::Ptr> getSockets() const;
-  [[nodiscard]] std::vector<Socket::Ptr> getSocks() const {
+  [[nodiscard]] std::vector<Socket::ptr> getSockets() const;
+  [[nodiscard]] std::vector<Socket::ptr> getSocks() const {
     return getSockets();
   }
   [[nodiscard]] virtual std::string toString(
       const std::string& prefix = "") const;
 
  protected:
-  /** @brief 处理一个已建立的客户端连接，派生服务器在这里实现协议。 */
-  virtual void handleClient(Socket::Ptr client);
+  /** @brief 处理已建立的客户端连接，派生类在此实现应用层协议（如 HTTP）。 */
+  virtual void handleClient(Socket::ptr client);
 
-  /** @brief 在 accept_worker 中循环接收一个监听 socket 上的连接。 */
-  virtual void startAccept(Socket::Ptr listener);
+  /** @brief 在 accept_worker 中循环 accept 指定监听 socket 的连接。 */
+  virtual void startAccept(Socket::ptr listener);
 
-  /** @brief 供 HTTP 等派生服务器设置服务类型。 */
+  /** @brief 供派生服务器设置服务类型标识（如 "http"）。 */
   void setType(std::string type);
 
   [[nodiscard]] IOManager* getWorker() const noexcept { return worker_; }
@@ -97,14 +96,15 @@ class DROPLET_API TcpServer : public std::enable_shared_from_this<TcpServer>,
   }
 
  private:
-  void closeListeners(std::vector<Socket::Ptr> listeners);
+  void closeListeners(std::vector<Socket::ptr> listeners);
 
+ private:
   IOManager* worker_;
   IOManager* io_worker_;
   IOManager* accept_worker_;
 
   mutable std::mutex mutex_;
-  std::vector<Socket::Ptr> listeners_;
+  std::vector<Socket::ptr> listeners_;
   std::string name_{"droplet/0.1.0"};
   std::string type_{"tcp"};
   std::atomic<u64> recv_timeout_ms_{kDefaultRecvTimeoutMs};

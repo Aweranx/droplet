@@ -150,6 +150,54 @@ void HttpResponse::initConnection() {
   }
 }
 
+std::ostream &HttpResponse::dumpHeader(std::ostream &stream,
+                                        bool include_content_length) const {
+  stream << "HTTP/" << static_cast<unsigned int>(version_ >> 4U) << '.'
+         << static_cast<unsigned int>(version_ & 0x0FU) << ' '
+         << static_cast<u16>(status_) << ' '
+         << (reason_.empty() ? HttpStatusToString(status_) : reason_) << "\r\n";
+
+  bool has_content_length = false;
+  bool has_transfer_encoding = false;
+  bool has_connection = false;
+  for (const auto &[key, value] : headers_) {
+    if (CaseInsensitiveEqual(key, "connection")) {
+      has_connection = true;
+      if (!websocket_) {
+        continue;
+      }
+    } else if (CaseInsensitiveEqual(key, "content-length")) {
+      has_content_length = true;
+    } else if (CaseInsensitiveEqual(key, "transfer-encoding")) {
+      has_transfer_encoding = true;
+    }
+    stream << key << ": " << value << "\r\n";
+  }
+
+  for (const auto &cookie : cookies_) {
+    stream << "Set-Cookie: " << cookie << "\r\n";
+  }
+
+  if (!websocket_ && !has_connection) {
+    stream << "Connection: " << (close_ ? "close" : "keep-alive") << "\r\n";
+  } else if (!websocket_ && has_connection) {
+    stream << "Connection: " << (close_ ? "close" : "keep-alive") << "\r\n";
+  }
+
+  if (include_content_length && !websocket_ && !has_content_length &&
+      !has_transfer_encoding && ResponseAllowsBody(status_)) {
+    stream << "Content-Length: " << body_.size() << "\r\n";
+  }
+
+  return stream << "\r\n";
+}
+
+std::string HttpResponse::toHeaderString(bool include_content_length) const {
+  std::ostringstream stream;
+  dumpHeader(stream, include_content_length);
+  return stream.str();
+}
+
 std::ostream &HttpResponse::dump(std::ostream &stream) const {
   stream << "HTTP/" << static_cast<unsigned int>(version_ >> 4U) << '.'
          << static_cast<unsigned int>(version_ & 0x0FU) << ' '

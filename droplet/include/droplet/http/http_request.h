@@ -20,6 +20,7 @@ class HttpResponse;
 class DROPLET_API HttpRequest {
 public:
   using Ptr = std::shared_ptr<HttpRequest>;
+  using ptr = Ptr;
   using MapType = HttpMap;
 
   explicit HttpRequest(u8 version = 0x11, bool close = true);

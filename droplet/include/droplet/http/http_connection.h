@@ -5,6 +5,7 @@
 #include <droplet/export.h>
 #include <droplet/http/http.h>
 #include <droplet/http/http_request.h>
+#include <droplet/http/http_parser.h>
 #include <droplet/http/http_response.h>
 #include <droplet/stream/socket_stream.h>
 #include <droplet/http/uri.h>
@@ -23,6 +24,7 @@ namespace droplet::http {
 /** @brief 一次 HTTP 客户端操作的结果。 */
 struct DROPLET_API HttpResult {
   using Ptr = std::shared_ptr<HttpResult>;
+  using ptr = Ptr;
 
   enum class Error : int {
     OK = 0,
@@ -54,14 +56,88 @@ struct DROPLET_API HttpResult {
   std::string error;
 };
 
+/** @brief 面向流式代理的分级超时配置（毫秒）。 */
+struct DROPLET_API HttpTimeouts {
+  u64 connect_ms{3000};
+  u64 header_ms{30000};     // 首包/TTFT 超时
+  u64 body_idle_ms{30000};  // 流式 chunk 间空闲超时
+};
+
+class HttpConnection;
 class HttpConnectionPool;
+
+/**
+ * @brief 两段式流式 HTTP 响应句柄（专供 SSE / Chunked 反向代理使用）。
+ *
+ * 持有独占的 HttpConnection::ptr 租约：
+ * - 正常读完响应体且服务端允许 Keep-Alive 时，析构自动归还连接池；
+ * - 中途调用 close() 或未读完即析构，立刻关闭上游连接取消推理，绝不归还脏连接。
+ */
+class DROPLET_API HttpStreamResponse final {
+public:
+  using Ptr = std::shared_ptr<HttpStreamResponse>;
+  using ptr = Ptr;
+
+  HttpStreamResponse(std::shared_ptr<HttpConnection> connection,
+                     HttpResponse::ptr header, bool chunked,
+                     bool has_content_length, u64 content_length,
+                     bool close_delimited, bool no_body, u64 body_idle_ms);
+  ~HttpStreamResponse();
+
+  HttpStreamResponse(const HttpStreamResponse &) = delete;
+  HttpStreamResponse &operator=(const HttpStreamResponse &) = delete;
+
+  [[nodiscard]] const HttpResponse::ptr &header() const noexcept {
+    return header_;
+  }
+  [[nodiscard]] HttpStatus status() const noexcept {
+    return header_ ? header_->getStatus() : HttpStatus::INTERNAL_SERVER_ERROR;
+  }
+  [[nodiscard]] bool isChunked() const noexcept { return chunked_; }
+  [[nodiscard]] bool isFinished() const noexcept { return finished_; }
+  [[nodiscard]] bool hasError() const noexcept {
+    return error_ != HttpResult::Error::OK;
+  }
+  [[nodiscard]] HttpResult::Error getError() const noexcept { return error_; }
+  [[nodiscard]] const std::string &getErrorMessage() const noexcept {
+    return error_message_;
+  }
+
+  /**
+   * @brief 读取下一段解码后的响应体数据（chunked 逐块解码，定长/关闭定界按分片读出）。
+   * @return true 表示 out 含有新数据；false 表示已正常读到 EOF 或发生错误。
+   */
+  [[nodiscard]] bool readChunk(std::string &out);
+
+  /** @brief 主动关闭上游连接（下游客户端断开时调用，立即取消上游推理）。 */
+  void close() noexcept;
+
+private:
+  void markFinishedCleanly() noexcept;
+  void fail(HttpResult::Error err, std::string msg) noexcept;
+
+  std::shared_ptr<HttpConnection> connection_;
+  HttpResponse::ptr header_;
+  ChunkedDecoder decoder_;
+  u64 remaining_length_{0};
+  u64 body_idle_ms_{30000};
+  bool chunked_{false};
+  bool has_content_length_{false};
+  bool close_delimited_{false};
+  bool finished_{false};
+  HttpResult::Error error_{HttpResult::Error::OK};
+  std::string error_message_;
+};
+
 
 /** @brief 客户端视角的一条 HTTP/1.x 连接。 */
 class DROPLET_API HttpConnection : public SocketStream {
   friend class HttpConnectionPool;
+  friend class HttpStreamResponse;
 
 public:
   using Ptr = std::shared_ptr<HttpConnection>;
+  using ptr = Ptr;
 
   static HttpResult::Ptr DoGet(const std::string &url, u64 timeout_ms,
                                const HttpMap &headers = {},
@@ -84,9 +160,12 @@ public:
   static HttpResult::Ptr DoRequest(const HttpRequest::Ptr &request,
                                    const Uri::Ptr &uri, u64 timeout_ms);
 
-  explicit HttpConnection(Socket::Ptr socket, bool owner = true);
+  explicit HttpConnection(Socket::ptr socket, bool owner = true);
 
   [[nodiscard]] HttpResponse::Ptr recvResponse();
+  /** @brief 仅读取响应头并返回流式响应句柄（不等 Body）。 */
+  [[nodiscard]] static HttpStreamResponse::ptr RecvResponseHeader(
+      const HttpConnection::ptr &connection, u64 body_idle_ms = 30000);
   int sendRequest(const HttpRequest::Ptr &request);
 
   [[nodiscard]] HttpResult::Error getLastError() const noexcept {
@@ -114,6 +193,7 @@ class DROPLET_API HttpConnectionPool
     : public std::enable_shared_from_this<HttpConnectionPool> {
 public:
   using Ptr = std::shared_ptr<HttpConnectionPool>;
+  using ptr = Ptr;
 
   static Ptr Create(const std::string &origin, std::string vhost, u32 max_size,
                     u64 max_alive_time_ms, u32 max_requests);
@@ -145,6 +225,10 @@ public:
                             u64 timeout_ms, const HttpMap &headers = {},
                             const std::string &body = {});
   HttpResult::Ptr doRequest(const HttpRequest::Ptr &request, u64 timeout_ms);
+  /** @brief 发送请求并立即返回流式响应句柄（支持分级超时与 SSE 透传）。 */
+  [[nodiscard]] HttpStreamResponse::ptr sendStream(
+      const HttpRequest::ptr &request,
+      const HttpTimeouts &timeouts = {});
 
   [[nodiscard]] const std::string &getHost() const noexcept { return host_; }
   [[nodiscard]] u16 getPort() const noexcept { return port_; }
