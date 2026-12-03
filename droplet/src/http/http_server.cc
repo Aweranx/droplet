@@ -1,6 +1,6 @@
 #include <droplet/http/http_server.h>
 
-#include <droplet/http/http_session.h>
+#include "http/http_session.h"
 #include <droplet/logger/log.h>
 
 #include <exception>
@@ -83,7 +83,8 @@ void HttpServer::handleClient(Socket::ptr client) {
       if (request->getMethod() == HttpMethod::HEAD) {
         response->setBody({});
       }
-      if (session->sendResponse(response) <= 0 || close_after_response) {
+      const auto sent = session->sendResponse(response);
+      if (!sent || *sent == 0 || close_after_response) {
         break;
       }
     } else if (close_after_response) {

@@ -34,7 +34,7 @@ accept_worker_（每监听端口 1 个 startAccept 协程）
 
 ## 架构
 
-模块头文件位于 `include/droplet/tcpserver/tcp_server.h`，实现位于 `src/tcpserver/tcp_server.cc`，单元测试位于 `tests/gtest/test_tcp_server.cc`，示例程序位于 `examples/tcp_echo_server.cc`：
+模块头文件位于 `include/droplet/tcpserver/tcp_server.h`，实现位于 `src/tcpserver/tcp_server.cc`，单元测试位于 `tests/droplet_test/test_tcp_server.cc`，示例程序位于 `examples/tcp_echo_server.cc`：
 
 ### 三调度器职责分离
 
@@ -77,14 +77,17 @@ accept_worker_（每监听端口 1 个 startAccept 协程）
 
 ## tcpserver的实现细节
 
-### 全有或全无绑定与运行期互斥
+### 全有或全无绑定与 `std::expected` 错误返回
 
-- `bind()` 要求服务器处于 `isStop()` 状态（运行中返回 `false` 并置 `errno = EBUSY`）。
-- 批量绑定过程中若某个地址为空、`bind` 或 `listen` 失败，会记录该地址到 `failures` 并在循环结束后回滚关闭所有已成功创建的监听 socket，同时保留最后一个失败的 `errno`。
+- `bind()` 与 `start()` 统一返回 `TcpServer::Result = std::expected<void, std::error_code>`，不再向全局 `errno` 写错误码：
+  - 地址列表为空或无有效监听 socket 时返回 `std::errc::invalid_argument`；
+  - 服务器处于运行态再次调用 `bind()` 返回 `std::errc::device_or_resource_busy`；
+  - 底层 `Socket::bind`/`listen` 失败时在边界通过 `CaptureSocketError()` 转为 `std::error_code` 返回，并回滚关闭本次已创建的全部监听 socket。
+- `startAccept()` 在 `listener->accept()` 失败时同样立刻转为 `std::error_code` 判断停服/取消条件并记录日志。
 
 ### `shared_from_this` 生命周期保活
 
-- `start()` 先通过 `weak_from_this().lock()` 检查 `TcpServer` 必须由 `std::shared_ptr` 持有（栈对象调用 `start()` 会返回 `false` 并置 `errno = EINVAL`）。
+- `start()` 先通过 `weak_from_this().lock()` 检查 `TcpServer` 必须由 `std::shared_ptr` 持有（栈对象调用 `start()` 返回 `std::unexpected(std::errc::invalid_argument)`）。
 - 每个 `startAccept()` 与 `handleClient()` 协程均按值捕获 `TcpServer::ptr self`，确保在所有监听和连接协程彻底退出前 `TcpServer` 对象不会被提前析构。
 
 ### 幂等启停与析构兜底
@@ -109,8 +112,12 @@ class EchoServer final : public droplet::TcpServer {
     droplet::SocketStream stream(std::move(client));
     char buf[4096];
     while (true) {
-      const int n = stream.read(buf, sizeof(buf));
-      if (n <= 0 || stream.writeFixSize(buf, static_cast<std::size_t>(n)) != n) {
+      const auto n = stream.read(buf, sizeof(buf));
+      if (!n || *n == 0) {
+        break;
+      }
+      const auto w = stream.writeFixSize(buf, *n);
+      if (!w || *w != *n) {
         break;
       }
     }
@@ -139,7 +146,7 @@ void run() {
 `tcpserver` 模块提供了 **简洁、并发安全、可扩展的多线程协程 TCP 服务端基类**：
 
 - 支持多地址全有或全无绑定、`accept_worker` / `io_worker` / `worker` 职责分离、配置驱动默认读超时与幂等启停；
-- 借助 `Socket::cancelAccept()` 与 `hook` 实现跨线程优雅停服与错误退避，并由 `tests/gtest/test_tcp_server.cc`（5 个用例）与 `examples/tcp_echo_server.cc` 完整验证。
+- 借助 `Socket::cancelAccept()` 与 `hook` 实现跨线程优雅停服与错误退避，并由 `tests/droplet_test/test_tcp_server.cc`（5 个用例）与 `examples/tcp_echo_server.cc` 完整验证。
 
 ---
 

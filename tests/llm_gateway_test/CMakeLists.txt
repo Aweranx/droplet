@@ -20,6 +20,9 @@ foreach(TEST_SOURCE IN LISTS LLM_GATEWAY_TEST_SOURCES)
     endif()
 
     add_executable("${TEST_NAME}" "${TEST_SOURCE}")
+    target_compile_definitions("${TEST_NAME}" PRIVATE
+        LLM_GATEWAY_SAMPLE_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../../etc/llm_gateway.yml"
+    )
     target_link_libraries("${TEST_NAME}" PRIVATE
         llm_gateway_core
         GTest::gtest_main

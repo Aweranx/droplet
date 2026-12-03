@@ -2,66 +2,78 @@
 
 namespace droplet {
 
-int Stream::readFixSize(void* buffer, std::size_t length) {
+IoResult Stream::readFixSize(void* buffer, std::size_t length) {
   if (buffer == nullptr && length != 0) {
-    return -1;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
   std::size_t offset = 0;
   while (offset < length) {
-    const int result =
+    const IoResult result =
         read(static_cast<char*>(buffer) + offset, length - offset);
-    if (result <= 0) {
+    if (!result) {
       return result;
     }
-    offset += static_cast<std::size_t>(result);
+    if (*result == 0) {
+      return std::size_t{0};
+    }
+    offset += *result;
   }
-  return static_cast<int>(length);
+  return length;
 }
 
-int Stream::readFixSize(ByteArray::ptr buffer, std::size_t length) {
+IoResult Stream::readFixSize(ByteArray::ptr buffer, std::size_t length) {
   if (!buffer && length != 0) {
-    return -1;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
   std::size_t offset = 0;
   while (offset < length) {
-    const int result = read(buffer, length - offset);
-    if (result <= 0) {
+    const IoResult result = read(buffer, length - offset);
+    if (!result) {
       return result;
     }
-    offset += static_cast<std::size_t>(result);
+    if (*result == 0) {
+      return std::size_t{0};
+    }
+    offset += *result;
   }
-  return static_cast<int>(length);
+  return length;
 }
 
-int Stream::writeFixSize(const void* buffer, std::size_t length) {
+IoResult Stream::writeFixSize(const void* buffer, std::size_t length) {
   if (buffer == nullptr && length != 0) {
-    return -1;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
   std::size_t offset = 0;
   while (offset < length) {
-    const int result =
+    const IoResult result =
         write(static_cast<const char*>(buffer) + offset, length - offset);
-    if (result <= 0) {
+    if (!result) {
       return result;
     }
-    offset += static_cast<std::size_t>(result);
+    if (*result == 0) {
+      return std::size_t{0};
+    }
+    offset += *result;
   }
-  return static_cast<int>(length);
+  return length;
 }
 
-int Stream::writeFixSize(ByteArray::ptr buffer, std::size_t length) {
+IoResult Stream::writeFixSize(ByteArray::ptr buffer, std::size_t length) {
   if (!buffer && length != 0) {
-    return -1;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
   std::size_t offset = 0;
   while (offset < length) {
-    const int result = write(buffer, length - offset);
-    if (result <= 0) {
+    const IoResult result = write(buffer, length - offset);
+    if (!result) {
       return result;
     }
-    offset += static_cast<std::size_t>(result);
+    if (*result == 0) {
+      return std::size_t{0};
+    }
+    offset += *result;
   }
-  return static_cast<int>(length);
+  return length;
 }
 
 }  // namespace droplet

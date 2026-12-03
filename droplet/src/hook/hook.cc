@@ -35,7 +35,7 @@ std::once_flag g_hookInitOnce;
 // 默认 TCP connect 超时时间（毫秒），可通过配置项 tcp.connect.timeout 热更新
 std::atomic<u64> g_connectTimeout{5000};
 
-// 统一维护全部需要 dlsym(RTLD_NEXT) 解析的系统调用列表，与 hook.h 严格一致
+// 统一维护全部需要 dlsym(RTLD_NEXT) 解析的系统调用列表
 #define DROPLET_HOOK_FUN(XX) \
   XX(sleep)                  \
   XX(usleep)                 \

@@ -1,5 +1,5 @@
 #include <droplet/http/http.h>
-#include <droplet/http/http_parser.h>
+#include "http/http_parser.h"
 #include <droplet/http/http_request.h>
 #include <droplet/http/http_response.h>
 #include <gtest/gtest.h>

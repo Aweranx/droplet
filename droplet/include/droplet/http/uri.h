@@ -17,11 +17,10 @@ namespace droplet {
 /** @brief RFC 3986 URI 的轻量数据模型与解析器。 */
 class DROPLET_API Uri {
 public:
-  using Ptr = std::shared_ptr<Uri>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<Uri>;
 
   /** @return 解析成功的 URI；语法非法时返回 nullptr。 */
-  [[nodiscard]] static Ptr Create(std::string_view text);
+  [[nodiscard]] static ptr Create(std::string_view text);
 
   Uri() = default;
 

@@ -119,7 +119,7 @@ void ToLowerAscii(std::string &value) {
 
 } // namespace
 
-Uri::Ptr Uri::Create(std::string_view text) {
+Uri::ptr Uri::Create(std::string_view text) {
   if (!IsValidUriText(text)) {
     return nullptr;
   }

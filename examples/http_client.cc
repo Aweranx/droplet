@@ -4,8 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include "droplet/http/http_connection.h"
-#include "droplet/http/uri.h"
+#include <droplet/http.h>
 #include "droplet/scheduler/iomanager.h"
 
 namespace {
@@ -132,6 +131,12 @@ int RunStreamRequest(const std::string& url, bool is_post,
 
 }  // namespace
 
+// Usage:
+//   ./bin/examples/http_client <url> [--stream] [--post <body>]
+// Example:
+//   ./bin/examples/http_client 'http://127.0.0.1:8080/hello?name=droplet'
+//   ./bin/examples/http_client 'http://127.0.0.1:8080/echo' --post 'ping-pong'
+//   ./bin/examples/http_client 'http://127.0.0.1:8080/stream' --stream
 int main(int argc, char** argv) {
   if (argc < 2) {
     PrintUsage(argv[0]);

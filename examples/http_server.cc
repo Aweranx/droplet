@@ -8,11 +8,8 @@
 
 #include <unistd.h>
 
-#include "droplet/http/http_server.h"
-#include "droplet/http/router.h"
+#include <droplet/http.h>
 #include "droplet/logger/log.h"
-#include "droplet/scheduler/iomanager.h"
-#include "droplet/socket/address.h"
 
 namespace {
 
@@ -106,6 +103,12 @@ void RegisterRoutes(const HttpServer::ptr& server) {
 
 }  // namespace
 
+// Usage:
+//   ./bin/examples/http_server [host] [port]
+// Example:
+//   ./bin/examples/http_server 127.0.0.1 8080
+//   curl http://127.0.0.1:8080/hello?name=droplet
+//   curl -N http://127.0.0.1:8080/stream
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1";
   std::uint16_t port = 8080;

@@ -146,7 +146,7 @@ TEST_F(HttpConnectionTest, ReusesAConnectionAndEnforcesPoolCapacity) {
 }
 
 TEST_F(HttpConnectionTest, AConnectionLeaseMayOutliveItsPool) {
-  HttpConnection::Ptr lease;
+  HttpConnection::ptr lease;
   {
     auto pool = HttpConnectionPool::Create(origin(), {}, 1, 60'000, 10);
     ASSERT_NE(pool, nullptr);

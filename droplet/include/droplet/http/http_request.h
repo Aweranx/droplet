@@ -19,8 +19,7 @@ class HttpResponse;
 /** @brief 一个 HTTP 请求的数据模型。 */
 class DROPLET_API HttpRequest {
 public:
-  using Ptr = std::shared_ptr<HttpRequest>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<HttpRequest>;
   using MapType = HttpMap;
 
   explicit HttpRequest(u8 version = 0x11, bool close = true);

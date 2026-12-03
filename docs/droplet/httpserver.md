@@ -38,7 +38,7 @@
 
 ## 架构
 
-模块头文件位于 `include/droplet/http/`，实现位于 `src/http/`，测试覆盖 `test_http.cc`、`test_uri.cc`、`test_http_response_parser.cc`、`test_http_session.cc`、`test_http_server.cc`、`test_http_connection.cc` 与 `test_http_stream.cc`，按职责分为四层：
+模块对外统一入口为 `include/droplet/http.h`（聚合 `include/droplet/http/` 下的公开模型、路由、服务端与客户端头文件），内部解析器与会话头文件（`http_parser.h`、`http_session.h`）下沉于 `src/http/` 对外隐藏；测试覆盖 `test_http.cc`、`test_uri.cc`、`test_http_response_parser.cc`、`test_http_session.cc`、`test_http_server.cc`、`test_http_connection.cc` 与 `test_http_stream.cc`，按职责分为四层：
 
 ### 协议数据模型与 URI
 
@@ -87,6 +87,12 @@
 ---
 
 ## http的实现细节
+
+### 统一值返回错误处理
+
+- `HttpSession` 完全移除 `<cerrno>`：`sendResponse()` 返回 `IoResult`（`std::expected<std::size_t, std::error_code>`），`recvRequest()` 通过 `getLastError()` 暴露 `std::error_code`（解析失败为 `std::errc::protocol_error`，读取失败直接透传底层 `IoResult.error()`）。
+- `HttpConnection` 与 `HttpStreamResponse` 全程直接消费 `IoResult.error()`（统一通过 `IsTimeoutError(std::error_code)` 判定超时）并映射为结构化 `HttpResult::Error` + 错误消息；`sendRequest()` 返回 `IoResult`，仅在 `Socket::connect()` 边界保留 1 处 `CaptureSocketError()`。
+- 业务 Handler 意外抛出的 C++ 异常由 `HttpServer::handleClient()` 在边界 `try/catch` 统一兜底转为 `500 Internal Server Error`（若流式响应已发出则标记连接不完整并强制关闭）。
 
 ### 流式异常与 Keep-Alive 安全
 

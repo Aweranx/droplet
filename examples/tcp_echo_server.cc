@@ -27,12 +27,12 @@ class EchoServer final : public droplet::TcpServer {
     droplet::SocketStream stream(std::move(client));
     std::array<char, 4096> buffer{};
     while (true) {
-      const int count = stream.read(buffer.data(), buffer.size());
-      if (count <= 0) {
+      const auto count = stream.read(buffer.data(), buffer.size());
+      if (!count || *count == 0) {
         break;
       }
-      if (stream.writeFixSize(buffer.data(), static_cast<std::size_t>(count)) !=
-          count) {
+      const auto written = stream.writeFixSize(buffer.data(), *count);
+      if (!written || *written != *count) {
         break;
       }
     }
@@ -53,6 +53,11 @@ bool ParsePort(std::string_view text, u16& port) {
 
 }  // namespace
 
+// Usage:
+//   ./bin/examples/tcp_echo_server [port]
+// Example:
+//   ./bin/examples/tcp_echo_server 8080
+//   nc 127.0.0.1 8080
 int main(int argc, char** argv) {
   u16 port = 8080;
   if (argc > 2 || (argc == 2 && !ParsePort(argv[1], port))) {

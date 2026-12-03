@@ -1,0 +1,72 @@
+# droplet 核心网络库配置文件
+# 可通过 droplet::Config::LoadFromYaml(YAML::LoadFile("etc/droplet.yml"))
+# 或 droplet::Config::LoadFromConfDir("etc") 加载。
+# 说明：标注 [已生效] 的项已接入 Config::Lookup，加载后立即生效；
+#       标注 [预留项] 的项对应当前模块默认值，后续接入 Config::Lookup 后可直接热更新。
+
+# ============================================================
+# Hook 模块（droplet/src/hook/hook.cc）
+# ============================================================
+tcp:
+  connect:
+    # [已生效] 默认 TCP connect 超时时间（毫秒），支持运行时热更新监听
+    timeout: 5000
+
+# ============================================================
+# TcpServer 模块（droplet/src/tcpserver/tcp_server.cc）
+# ============================================================
+tcp_server:
+  # [已生效] 服务端客户端连接默认读超时时间（毫秒）
+  read_timeout: 120000
+
+# ============================================================
+# Fiber 协程模块（droplet/include/droplet/fiber/fiber.h）
+# ============================================================
+fiber:
+  # [预留项] 默认协程栈大小（字节，默认 128 KiB）
+  stack_size: 131072
+
+# ============================================================
+# IOManager / Scheduler 模块（droplet/include/droplet/scheduler/）
+# ============================================================
+scheduler:
+  # [预留项] 默认 I/O 工作线程数
+  io_threads: 4
+  # [预留项] 默认 Accept 工作线程数
+  accept_threads: 1
+
+# ============================================================
+# Stream / ByteArray 模块（droplet/include/droplet/stream/）
+# ============================================================
+stream:
+  # [预留项] ByteArray 链式内存块默认单块大小（字节，默认 4 KiB）
+  bytearray_base_size: 4096
+
+# ============================================================
+# HTTP 协议与流式传输模块（droplet/include/droplet/http/）
+# ============================================================
+http:
+  server:
+    # [预留项] 服务端标识（写入 Server 响应头）
+    name: "droplet/0.1.0"
+    # [预留项] 是否启用 HTTP/1.1 Keep-Alive
+    keep_alive: true
+  request:
+    # [预留项] 请求解析读缓冲大小（字节，默认 4 KiB）
+    buffer_size: 4096
+    # [预留项] 允许的最大请求体大小（字节，默认 64 MiB）
+    max_body_size: 67108864
+  response:
+    # [预留项] 响应解析读缓冲大小（字节，默认 4 KiB）
+    buffer_size: 4096
+    # [预留项] 允许的最大响应体大小（字节，默认 64 MiB）
+    max_body_size: 67108864
+  client:
+    # [预留项] HttpTimeouts 分级超时默认值（毫秒）
+    connect_timeout_ms: 3000
+    header_timeout_ms: 30000
+    body_idle_timeout_ms: 30000
+    # [预留项] HttpConnectionPool 默认连接池参数
+    pool_max_size: 32
+    pool_max_alive_ms: 60000
+    pool_max_requests: 1000

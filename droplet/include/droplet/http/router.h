@@ -4,7 +4,6 @@
 #include <droplet/http/http.h>
 #include <droplet/http/http_request.h>
 #include <droplet/http/http_response.h>
-#include <droplet/http/http_session.h>
 #include <droplet/types.h>
 
 #include <any>
@@ -20,6 +19,8 @@
 namespace droplet::http {
 
 class HttpRouter;
+class HttpSession;
+class HttpSession;
 
 /**
  * @brief 现代协程 HTTP 请求上下文（兼具 Gin Context 与 Go ResponseWriter 职责）。
@@ -33,7 +34,7 @@ class DROPLET_API HttpContext final {
   using Handler = std::function<void(HttpContext&)>;
 
   HttpContext(HttpRequest::ptr request, HttpResponse::ptr response,
-              HttpSession::ptr session);
+              std::shared_ptr<HttpSession> session);
 
   [[nodiscard]] const HttpRequest::ptr& request() const noexcept {
     return request_;
@@ -41,7 +42,7 @@ class DROPLET_API HttpContext final {
   [[nodiscard]] const HttpResponse::ptr& response() const noexcept {
     return response_;
   }
-  [[nodiscard]] const HttpSession::ptr& session() const noexcept {
+  [[nodiscard]] const std::shared_ptr<HttpSession>& session() const noexcept {
     return session_;
   }
 
@@ -105,7 +106,7 @@ class DROPLET_API HttpContext final {
  private:
   HttpRequest::ptr request_;
   HttpResponse::ptr response_;
-  HttpSession::ptr session_;
+  std::shared_ptr<HttpSession> session_;
   std::unordered_map<std::string, std::string> params_;
   std::unordered_map<std::string, std::any> values_;
   std::vector<Handler> chain_;
@@ -121,8 +122,7 @@ class DROPLET_API HttpContext final {
  */
 class DROPLET_API HttpRouter final {
  public:
-  using Ptr = std::shared_ptr<HttpRouter>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<HttpRouter>;
   using Handler = HttpContext::Handler;
   using Middleware = HttpContext::Handler;
 

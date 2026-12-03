@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cstring>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -17,6 +16,12 @@ namespace droplet {
 namespace {
 
 const LoggerPtr g_logger = DROPLET_LOG_NAME("system");
+
+[[nodiscard]] std::error_code CaptureSocketError() noexcept {
+  const int err = errno;
+  return err != 0 ? std::error_code(err, std::system_category())
+                  : std::make_error_code(std::errc::io_error);
+}
 
 ConfigVar<u64>::ptr TcpServerRecvTimeout() {
   static auto timeout = Config::Lookup<u64>(
@@ -45,7 +50,7 @@ TcpServer::~TcpServer() {
   closeListeners(std::move(listeners));
 }
 
-bool TcpServer::bind(const Address::ptr& address) {
+TcpServer::Result TcpServer::bind(const Address::ptr& address) {
   std::vector<Address::ptr> addresses{address};
   std::vector<Address::ptr> failures;
   return bind(addresses, failures);
@@ -53,36 +58,35 @@ bool TcpServer::bind(const Address::ptr& address) {
 
 // FOCUSPOINT: 多地址绑定采用全有或全无（all-or-nothing）语义：
 // 只要有任一地址 bind/listen 失败，立即回滚关闭本次已创建的全部监听 socket，
-// 避免服务处于半绑定状态。
-bool TcpServer::bind(const std::vector<Address::ptr>& addresses,
-                     std::vector<Address::ptr>& failures) {
+// 并以 std::error_code 返回首个/末个失败原因，不再写入全局 errno。
+TcpServer::Result TcpServer::bind(const std::vector<Address::ptr>& addresses,
+                                  std::vector<Address::ptr>& failures) {
   failures.clear();
   if (addresses.empty()) {
-    errno = EINVAL;
-    return false;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
   if (!isStop()) {
-    errno = EBUSY;
-    return false;
+    return std::unexpected(
+        std::make_error_code(std::errc::device_or_resource_busy));
   }
 
   std::vector<Socket::ptr> listeners;
   listeners.reserve(addresses.size());
-  int last_error = 0;
+  std::error_code last_error;
 
   for (const auto& address : addresses) {
     if (!address) {
-      last_error = EINVAL;
+      last_error = std::make_error_code(std::errc::invalid_argument);
       failures.push_back(address);
       continue;
     }
 
     auto sock = Socket::CreateTCP(address);
     if (!sock || !sock->bind(address) || !sock->listen()) {
-      last_error = errno != 0 ? errno : EIO;
+      last_error = CaptureSocketError();
       LOG_ERROR << "TcpServer bind/listen failed: addr=" << *address
-                << " errno=" << last_error << " (" << std::strerror(last_error)
-                << ")";
+                << " error=" << last_error.value() << " ("
+                << last_error.message() << ")";
       failures.push_back(address);
       if (sock) {
         (void)sock->close();
@@ -94,46 +98,43 @@ bool TcpServer::bind(const std::vector<Address::ptr>& addresses,
 
   if (!failures.empty()) {
     closeListeners(std::move(listeners));
-    errno = last_error != 0 ? last_error : EIO;
-    return false;
+    return std::unexpected(
+        last_error ? last_error : std::make_error_code(std::errc::io_error));
   }
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!stopped_.load(std::memory_order_acquire)) {
       closeListeners(std::move(listeners));
-      errno = EBUSY;
-      return false;
+      return std::unexpected(
+          std::make_error_code(std::errc::device_or_resource_busy));
     }
     listeners_.insert(listeners_.end(),
                       std::make_move_iterator(listeners.begin()),
                       std::make_move_iterator(listeners.end()));
   }
-  return true;
+  return {};
 }
 
-bool TcpServer::start() {
+TcpServer::Result TcpServer::start() {
   if (worker_ == nullptr || io_worker_ == nullptr ||
       accept_worker_ == nullptr) {
-    errno = EINVAL;
-    return false;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
 
   auto self = weak_from_this().lock();
   if (!self) {
-    errno = EINVAL;
-    return false;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
 
   std::vector<Socket::ptr> listeners;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!stopped_.load(std::memory_order_acquire)) {
-      return true;
+      return {};
     }
     if (listeners_.empty()) {
-      errno = EINVAL;
-      return false;
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     }
     stopped_.store(false, std::memory_order_release);
     listeners = listeners_;
@@ -144,7 +145,7 @@ bool TcpServer::start() {
   for (const auto& listener : listeners) {
     accept_worker_->addTask([self, listener] { self->startAccept(listener); });
   }
-  return true;
+  return {};
 }
 
 // FOCUSPOINT: stop() 置位停止标志并取出所有监听 socket，主动 cancelAccept + close，
@@ -247,12 +248,14 @@ void TcpServer::startAccept(Socket::ptr listener) {
       continue;
     }
 
-    const int error = errno;
-    if (isStop() || error == EBADF || error == EINVAL || error == ECANCELED) {
+    const std::error_code ec = CaptureSocketError();
+    if (isStop() || ec == std::errc::bad_file_descriptor ||
+        ec == std::errc::invalid_argument ||
+        ec == std::errc::operation_canceled) {
       break;
     }
     LOG_ERROR << "TcpServer accept failed: fd=" << listener->getSocket()
-              << " errno=" << error << " (" << std::strerror(error) << ")";
+              << " error=" << ec.value() << " (" << ec.message() << ")";
 
     // 遇 EMFILE 等持续错误时短暂协程休眠退避，避免 CPU 100% 忙循环
     (void)::usleep(10 * 1000);

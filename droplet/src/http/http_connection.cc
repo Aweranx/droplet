@@ -1,19 +1,17 @@
 #include <droplet/http/http_connection.h>
 #include <droplet/types.h>
-
-#include <droplet/http/http_parser.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <limits>
 #include <sstream>
 #include <utility>
 #include <vector>
 
-#include <sys/socket.h>
+#include "http/http_parser.h"
 
 namespace droplet::http {
 namespace {
@@ -69,11 +67,19 @@ namespace {
   return false;
 }
 
-[[nodiscard]] bool IsTimeoutError(int error) noexcept {
-  return error == ETIMEDOUT || error == EAGAIN || error == EWOULDBLOCK;
+[[nodiscard]] std::error_code CaptureSocketError() noexcept {
+  const int err = errno;
+  return err != 0 ? std::error_code(err, std::system_category())
+                  : std::make_error_code(std::errc::io_error);
 }
 
-void SetSocketTimeouts(const Socket::ptr &socket, u64 timeout_ms) {
+[[nodiscard]] bool IsTimeoutError(std::error_code ec) noexcept {
+  return ec == std::errc::timed_out ||
+         ec == std::errc::resource_unavailable_try_again ||
+         ec == std::errc::operation_would_block;
+}
+
+void SetSocketTimeouts(const Socket::ptr& socket, u64 timeout_ms) {
   if (!socket || timeout_ms == UINT64_MAX) {
     return;
   }
@@ -83,7 +89,7 @@ void SetSocketTimeouts(const Socket::ptr &socket, u64 timeout_ms) {
   socket->setSendTimeout(static_cast<i64>(bounded));
 }
 
-[[nodiscard]] std::string HostHeader(const Uri &uri) {
+[[nodiscard]] std::string HostHeader(const Uri& uri) {
   std::string result;
   if (uri.getHost().find(':') != std::string::npos) {
     result = '[' + uri.getHost() + ']';
@@ -110,10 +116,10 @@ void SetSocketTimeouts(const Socket::ptr &socket, u64 timeout_ms) {
   return result;
 }
 
-[[nodiscard]] HttpRequest::Ptr BuildRequest(HttpMethod method, std::string path,
+[[nodiscard]] HttpRequest::ptr BuildRequest(HttpMethod method, std::string path,
                                             std::string query, bool close,
-                                            const HttpMap &headers,
-                                            const std::string &body,
+                                            const HttpMap& headers,
+                                            const std::string& body,
                                             std::string default_host) {
   auto request = std::make_shared<HttpRequest>(0x11, close);
   request->setMethod(method);
@@ -122,7 +128,7 @@ void SetSocketTimeouts(const Socket::ptr &socket, u64 timeout_ms) {
   request->setBody(body);
 
   bool has_host = false;
-  for (const auto &[name, value] : headers) {
+  for (const auto& [name, value] : headers) {
     if (CaseInsensitiveEqual(name, "connection")) {
       if (HeaderContainsToken(value, "close")) {
         request->setClose(true);
@@ -142,22 +148,23 @@ void SetSocketTimeouts(const Socket::ptr &socket, u64 timeout_ms) {
   return request;
 }
 
-[[nodiscard]] HttpResult::Ptr MakeResult(HttpResult::Error error,
+[[nodiscard]] HttpResult::ptr MakeResult(HttpResult::Error error,
                                          std::string message,
-                                         HttpResponse::Ptr response = nullptr) {
+                                         HttpResponse::ptr response = nullptr) {
   return std::make_shared<HttpResult>(error, std::move(response),
                                       std::move(message));
 }
 
-[[nodiscard]] bool IsInterimResponse(const HttpResponse &response) noexcept {
+[[nodiscard]] bool IsInterimResponse(const HttpResponse& response) noexcept {
   const auto status = static_cast<u16>(response.getStatus());
   return status >= 100 && status < 200 && status != 101;
 }
 
-} // namespace
+}  // namespace
 
-HttpResult::HttpResult(Error code, HttpResponse::Ptr value, std::string message)
-    : result(static_cast<int>(code)), response(std::move(value)),
+HttpResult::HttpResult(Error code, HttpResponse::ptr value, std::string message)
+    : result(static_cast<int>(code)),
+      response(std::move(value)),
       error(std::move(message)) {}
 
 std::string HttpResult::toString() const {
@@ -174,35 +181,35 @@ HttpConnection::HttpConnection(Socket::ptr socket, bool owner)
   input_buffer_.reserve(HttpResponseParser::GetHttpResponseBufferSize());
 }
 
-HttpResult::Ptr HttpConnection::DoGet(const std::string &url, u64 timeout_ms,
-                                      const HttpMap &headers,
-                                      const std::string &body) {
+HttpResult::ptr HttpConnection::DoGet(const std::string& url, u64 timeout_ms,
+                                      const HttpMap& headers,
+                                      const std::string& body) {
   return DoRequest(HttpMethod::GET, url, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnection::DoGet(const Uri::Ptr &uri, u64 timeout_ms,
-                                      const HttpMap &headers,
-                                      const std::string &body) {
+HttpResult::ptr HttpConnection::DoGet(const Uri::ptr& uri, u64 timeout_ms,
+                                      const HttpMap& headers,
+                                      const std::string& body) {
   return DoRequest(HttpMethod::GET, uri, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnection::DoPost(const std::string &url, u64 timeout_ms,
-                                       const HttpMap &headers,
-                                       const std::string &body) {
+HttpResult::ptr HttpConnection::DoPost(const std::string& url, u64 timeout_ms,
+                                       const HttpMap& headers,
+                                       const std::string& body) {
   return DoRequest(HttpMethod::POST, url, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnection::DoPost(const Uri::Ptr &uri, u64 timeout_ms,
-                                       const HttpMap &headers,
-                                       const std::string &body) {
+HttpResult::ptr HttpConnection::DoPost(const Uri::ptr& uri, u64 timeout_ms,
+                                       const HttpMap& headers,
+                                       const std::string& body) {
   return DoRequest(HttpMethod::POST, uri, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnection::DoRequest(HttpMethod method,
-                                          const std::string &url,
+HttpResult::ptr HttpConnection::DoRequest(HttpMethod method,
+                                          const std::string& url,
                                           u64 timeout_ms,
-                                          const HttpMap &headers,
-                                          const std::string &body) {
+                                          const HttpMap& headers,
+                                          const std::string& body) {
   auto uri = Uri::Create(url);
   if (!uri) {
     return MakeResult(HttpResult::Error::INVALID_URL, "invalid URL: " + url);
@@ -210,10 +217,10 @@ HttpResult::Ptr HttpConnection::DoRequest(HttpMethod method,
   return DoRequest(method, uri, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnection::DoRequest(HttpMethod method,
-                                          const Uri::Ptr &uri, u64 timeout_ms,
-                                          const HttpMap &headers,
-                                          const std::string &body) {
+HttpResult::ptr HttpConnection::DoRequest(HttpMethod method,
+                                          const Uri::ptr& uri, u64 timeout_ms,
+                                          const HttpMap& headers,
+                                          const std::string& body) {
   if (!uri) {
     return MakeResult(HttpResult::Error::INVALID_URL, "URI is null");
   }
@@ -231,8 +238,8 @@ HttpResult::Ptr HttpConnection::DoRequest(HttpMethod method,
   return DoRequest(request, uri, timeout_ms);
 }
 
-HttpResult::Ptr HttpConnection::DoRequest(const HttpRequest::Ptr &request,
-                                          const Uri::Ptr &uri, u64 timeout_ms) {
+HttpResult::ptr HttpConnection::DoRequest(const HttpRequest::ptr& request,
+                                          const Uri::ptr& uri, u64 timeout_ms) {
   if (!request || !uri) {
     return MakeResult(HttpResult::Error::INVALID_URL,
                       "request and URI must not be null");
@@ -253,26 +260,23 @@ HttpResult::Ptr HttpConnection::DoRequest(const HttpRequest::Ptr &request,
                       "cannot create socket for " + address->toString());
   }
   if (!socket->connect(address, timeout_ms)) {
-    const int error = errno;
-    return MakeResult(IsTimeoutError(error) ? HttpResult::Error::TIMEOUT
-                                            : HttpResult::Error::CONNECT_FAIL,
-                      "connect to " + address->toString() +
-                          " failed: " + std::strerror(error));
+    const std::error_code ec = CaptureSocketError();
+    return MakeResult(
+        IsTimeoutError(ec) ? HttpResult::Error::TIMEOUT
+                           : HttpResult::Error::CONNECT_FAIL,
+        "connect to " + address->toString() + " failed: " + ec.message());
   }
   SetSocketTimeouts(socket, timeout_ms);
 
   auto connection = std::make_shared<HttpConnection>(socket);
-  const int sent = connection->sendRequest(request);
-  if (sent == 0) {
+  const IoResult sent = connection->sendRequest(request);
+  if (!sent) {
+    return MakeResult(connection->getLastError(),
+                      connection->getLastErrorMessage());
+  }
+  if (*sent == 0) {
     return MakeResult(HttpResult::Error::SEND_CLOSE_BY_PEER,
                       "peer closed while sending HTTP request");
-  }
-  if (sent < 0) {
-    const int error = errno;
-    return MakeResult(
-        IsTimeoutError(error) ? HttpResult::Error::TIMEOUT
-                              : HttpResult::Error::SEND_SOCKET_ERROR,
-        "send HTTP request failed: " + std::string(std::strerror(error)));
   }
   auto response = connection->recvResponse();
   if (!response) {
@@ -282,31 +286,30 @@ HttpResult::Ptr HttpConnection::DoRequest(const HttpRequest::Ptr &request,
   return MakeResult(HttpResult::Error::OK, "ok", std::move(response));
 }
 
-int HttpConnection::sendRequest(const HttpRequest::Ptr &request) {
+IoResult HttpConnection::sendRequest(const HttpRequest::ptr& request) {
   if (!request) {
-    errno = EINVAL;
     setLastError(HttpResult::Error::SEND_SOCKET_ERROR, "request is null");
-    return -1;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
   const std::string data = request->toString();
   pending_method_ = request->getMethod();
   reusable_ = false;
-  const int result = writeFixSize(data.data(), data.size());
-  if (result <= 0) {
-    const int error = errno;
-    setLastError(result == 0 ? HttpResult::Error::SEND_CLOSE_BY_PEER
-                             : (IsTimeoutError(error)
-                                    ? HttpResult::Error::TIMEOUT
-                                    : HttpResult::Error::SEND_SOCKET_ERROR),
-                 result == 0 ? "peer closed while sending HTTP request"
-                             : "send HTTP request failed: " +
-                                   std::string(std::strerror(error)));
+  const IoResult result = writeFixSize(data.data(), data.size());
+  if (!result) {
+    setLastError(IsTimeoutError(result.error())
+                     ? HttpResult::Error::TIMEOUT
+                     : HttpResult::Error::SEND_SOCKET_ERROR,
+                 "send HTTP request failed: " + result.error().message());
+    close();
+  } else if (*result == 0) {
+    setLastError(HttpResult::Error::SEND_CLOSE_BY_PEER,
+                 "peer closed while sending HTTP request");
     close();
   }
   return result;
 }
 
-HttpResponse::Ptr HttpConnection::recvResponse() {
+HttpResponse::ptr HttpConnection::recvResponse() {
   last_error_ = HttpResult::Error::OK;
   last_error_message_.clear();
   HttpResponseParser parser(pending_method_);
@@ -336,13 +339,14 @@ HttpResponse::Ptr HttpConnection::recvResponse() {
       }
     }
 
-    const int count = read(read_buffer.data(), read_buffer.size());
-    if (count > 0) {
-      input_buffer_.append(read_buffer.data(), static_cast<std::size_t>(count));
+    const IoResult count = read(read_buffer.data(), read_buffer.size());
+    if (count && *count > 0) {
+      input_buffer_.append(read_buffer.data(), *count);
       continue;
     }
 
-    if (count == 0 && !input_buffer_.empty()) {
+    const bool eof = count.has_value() && *count == 0;
+    if (eof && !input_buffer_.empty()) {
       const std::size_t buffered = input_buffer_.size();
       const std::size_t consumed =
           parser.execute(input_buffer_.data(), buffered, true);
@@ -361,15 +365,14 @@ HttpResponse::Ptr HttpConnection::recvResponse() {
       }
     }
 
-    const int error = errno;
-    if (count == 0) {
+    if (eof) {
       setLastError(HttpResult::Error::RECEIVE_CLOSE_BY_PEER,
                    "peer closed before a complete HTTP response was received");
     } else {
-      setLastError(
-          IsTimeoutError(error) ? HttpResult::Error::TIMEOUT
-                                : HttpResult::Error::RECEIVE_SOCKET_ERROR,
-          "receive HTTP response failed: " + std::string(std::strerror(error)));
+      setLastError(IsTimeoutError(count.error())
+                       ? HttpResult::Error::TIMEOUT
+                       : HttpResult::Error::RECEIVE_SOCKET_ERROR,
+                   "receive HTTP response failed: " + count.error().message());
     }
     close();
     return nullptr;
@@ -382,7 +385,7 @@ void HttpConnection::setLastError(HttpResult::Error error,
   last_error_message_ = std::move(message);
 }
 
-HttpConnectionPool::Ptr HttpConnectionPool::Create(const std::string &origin,
+HttpConnectionPool::ptr HttpConnectionPool::Create(const std::string& origin,
                                                    std::string vhost,
                                                    u32 max_size,
                                                    u64 max_alive_time_ms,
@@ -394,7 +397,7 @@ HttpConnectionPool::Ptr HttpConnectionPool::Create(const std::string &origin,
       max_size == 0) {
     return nullptr;
   }
-  return Ptr(new HttpConnectionPool(
+  return ptr(new HttpConnectionPool(
       uri->getHost(), std::move(vhost), static_cast<u16>(uri->getPort()),
       uri->getScheme() == "https", max_size, max_alive_time_ms, max_requests));
 }
@@ -402,36 +405,40 @@ HttpConnectionPool::Ptr HttpConnectionPool::Create(const std::string &origin,
 HttpConnectionPool::HttpConnectionPool(std::string host, std::string vhost,
                                        u16 port, bool is_https, u32 max_size,
                                        u64 max_alive_time_ms, u32 max_requests)
-    : host_(std::move(host)), vhost_(std::move(vhost)), port_(port),
-      is_https_(is_https), max_size_(max_size),
-      max_alive_time_ms_(max_alive_time_ms), max_requests_(max_requests) {}
+    : host_(std::move(host)),
+      vhost_(std::move(vhost)),
+      port_(port),
+      is_https_(is_https),
+      max_size_(max_size),
+      max_alive_time_ms_(max_alive_time_ms),
+      max_requests_(max_requests) {}
 
 HttpConnectionPool::~HttpConnectionPool() {
-  std::deque<HttpConnection *> connections;
+  std::deque<HttpConnection*> connections;
   {
     std::lock_guard lock(mutex_);
     connections.swap(idle_connections_);
   }
-  for (HttpConnection *connection : connections) {
+  for (HttpConnection* connection : connections) {
     delete connection;
   }
   total_.fetch_sub(static_cast<u32>(connections.size()),
                    std::memory_order_acq_rel);
 }
 
-HttpConnection::Ptr HttpConnectionPool::getConnection(u64 timeout_ms) {
+HttpConnection::ptr HttpConnectionPool::getConnection(u64 timeout_ms) {
   if (is_https_ || max_size_ == 0) {
     return nullptr;
   }
 
-  std::vector<HttpConnection *> invalid;
-  HttpConnection *connection = nullptr;
+  std::vector<HttpConnection*> invalid;
+  HttpConnection* connection = nullptr;
   bool reserved_slot = false;
   const u64 now = NowMilliseconds();
   {
     std::lock_guard lock(mutex_);
     while (!idle_connections_.empty()) {
-      HttpConnection *candidate = idle_connections_.front();
+      HttpConnection* candidate = idle_connections_.front();
       idle_connections_.pop_front();
       if (!candidate->isConnected() || !candidate->reusable_ ||
           isExpired(*candidate, now)) {
@@ -451,7 +458,7 @@ HttpConnection::Ptr HttpConnectionPool::getConnection(u64 timeout_ms) {
     }
   }
 
-  for (HttpConnection *candidate : invalid) {
+  for (HttpConnection* candidate : invalid) {
     delete candidate;
   }
   if (!invalid.empty()) {
@@ -479,8 +486,8 @@ HttpConnection::Ptr HttpConnectionPool::getConnection(u64 timeout_ms) {
   }
 
   const std::weak_ptr<HttpConnectionPool> weak_pool = weak_from_this();
-  return HttpConnection::Ptr(connection,
-                             [weak_pool](HttpConnection *released) noexcept {
+  return HttpConnection::ptr(connection,
+                             [weak_pool](HttpConnection* released) noexcept {
                                if (auto pool = weak_pool.lock()) {
                                  pool->releaseConnection(released);
                                } else {
@@ -489,37 +496,37 @@ HttpConnection::Ptr HttpConnectionPool::getConnection(u64 timeout_ms) {
                              });
 }
 
-HttpResult::Ptr HttpConnectionPool::doGet(std::string_view target,
+HttpResult::ptr HttpConnectionPool::doGet(std::string_view target,
                                           u64 timeout_ms,
-                                          const HttpMap &headers,
-                                          const std::string &body) {
+                                          const HttpMap& headers,
+                                          const std::string& body) {
   return doRequest(HttpMethod::GET, target, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnectionPool::doGet(const Uri::Ptr &uri, u64 timeout_ms,
-                                          const HttpMap &headers,
-                                          const std::string &body) {
+HttpResult::ptr HttpConnectionPool::doGet(const Uri::ptr& uri, u64 timeout_ms,
+                                          const HttpMap& headers,
+                                          const std::string& body) {
   return doRequest(HttpMethod::GET, uri, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnectionPool::doPost(std::string_view target,
+HttpResult::ptr HttpConnectionPool::doPost(std::string_view target,
                                            u64 timeout_ms,
-                                           const HttpMap &headers,
-                                           const std::string &body) {
+                                           const HttpMap& headers,
+                                           const std::string& body) {
   return doRequest(HttpMethod::POST, target, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnectionPool::doPost(const Uri::Ptr &uri, u64 timeout_ms,
-                                           const HttpMap &headers,
-                                           const std::string &body) {
+HttpResult::ptr HttpConnectionPool::doPost(const Uri::ptr& uri, u64 timeout_ms,
+                                           const HttpMap& headers,
+                                           const std::string& body) {
   return doRequest(HttpMethod::POST, uri, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnectionPool::doRequest(HttpMethod method,
+HttpResult::ptr HttpConnectionPool::doRequest(HttpMethod method,
                                               std::string_view target,
                                               u64 timeout_ms,
-                                              const HttpMap &headers,
-                                              const std::string &body) {
+                                              const HttpMap& headers,
+                                              const std::string& body) {
   if (is_https_) {
     return MakeResult(HttpResult::Error::UNSUPPORTED_SCHEME,
                       "HTTPS connection pools require TLS support");
@@ -547,11 +554,11 @@ HttpResult::Ptr HttpConnectionPool::doRequest(HttpMethod method,
   return doRequest(request, timeout_ms);
 }
 
-HttpResult::Ptr HttpConnectionPool::doRequest(HttpMethod method,
-                                              const Uri::Ptr &uri,
+HttpResult::ptr HttpConnectionPool::doRequest(HttpMethod method,
+                                              const Uri::ptr& uri,
                                               u64 timeout_ms,
-                                              const HttpMap &headers,
-                                              const std::string &body) {
+                                              const HttpMap& headers,
+                                              const std::string& body) {
   if (!uri) {
     return MakeResult(HttpResult::Error::INVALID_URL, "URI is null");
   }
@@ -567,7 +574,7 @@ HttpResult::Ptr HttpConnectionPool::doRequest(HttpMethod method,
   return doRequest(method, target, timeout_ms, headers, body);
 }
 
-HttpResult::Ptr HttpConnectionPool::doRequest(const HttpRequest::Ptr &request,
+HttpResult::ptr HttpConnectionPool::doRequest(const HttpRequest::ptr& request,
                                               u64 timeout_ms) {
   if (!request) {
     return MakeResult(HttpResult::Error::INVALID_URL, "request is null");
@@ -586,14 +593,14 @@ HttpResult::Ptr HttpConnectionPool::doRequest(const HttpRequest::Ptr &request,
                       "connection pool returned a disconnected connection");
   }
   SetSocketTimeouts(connection->getSocket(), timeout_ms);
-  const int sent = connection->sendRequest(request);
-  if (sent == 0) {
-    return MakeResult(HttpResult::Error::SEND_CLOSE_BY_PEER,
-                      "peer closed while sending pooled HTTP request");
-  }
-  if (sent < 0) {
+  const IoResult sent = connection->sendRequest(request);
+  if (!sent) {
     return MakeResult(connection->getLastError(),
                       connection->getLastErrorMessage());
+  }
+  if (*sent == 0) {
+    return MakeResult(HttpResult::Error::SEND_CLOSE_BY_PEER,
+                      "peer closed while sending pooled HTTP request");
   }
   auto response = connection->recvResponse();
   if (!response) {
@@ -609,7 +616,7 @@ std::size_t HttpConnectionPool::getIdleConnectionCount() const {
 }
 
 void HttpConnectionPool::releaseConnection(
-    HttpConnection *connection) noexcept {
+    HttpConnection* connection) noexcept {
   if (!connection) {
     return;
   }
@@ -630,7 +637,7 @@ void HttpConnectionPool::releaseConnection(
   }
 }
 
-bool HttpConnectionPool::isExpired(const HttpConnection &connection,
+bool HttpConnectionPool::isExpired(const HttpConnection& connection,
                                    u64 now_ms) const noexcept {
   const bool lifetime_expired =
       max_alive_time_ms_ != 0 &&
@@ -640,13 +647,13 @@ bool HttpConnectionPool::isExpired(const HttpConnection &connection,
   return lifetime_expired || request_limit_reached;
 }
 
-
 HttpStreamResponse::HttpStreamResponse(
     std::shared_ptr<HttpConnection> connection, HttpResponse::ptr header,
     bool chunked, bool has_content_length, u64 content_length,
     bool close_delimited, bool no_body, u64 body_idle_ms)
     : connection_(std::move(connection)),
       header_(std::move(header)),
+      decoder_(chunked ? std::make_unique<ChunkedDecoder>() : nullptr),
       remaining_length_(content_length),
       body_idle_ms_(body_idle_ms),
       chunked_(chunked),
@@ -670,8 +677,8 @@ HttpStreamResponse::~HttpStreamResponse() {
 void HttpStreamResponse::markFinishedCleanly() noexcept {
   finished_ = true;
   if (connection_ && header_) {
-    connection_->reusable_ = !header_->isClose() && !close_delimited_ &&
-                             connection_->isConnected();
+    connection_->reusable_ =
+        !header_->isClose() && !close_delimited_ && connection_->isConnected();
   }
 }
 
@@ -689,7 +696,7 @@ void HttpStreamResponse::close() noexcept {
   }
 }
 
-bool HttpStreamResponse::readChunk(std::string &out) {
+bool HttpStreamResponse::readChunk(std::string& out) {
   out.clear();
   if (finished_ || !connection_) {
     return false;
@@ -698,18 +705,18 @@ bool HttpStreamResponse::readChunk(std::string &out) {
   std::array<char, HttpResponseParser::kDefaultBufferSize> buffer{};
 
   if (chunked_) {
-    while (!decoder_.isFinished() && !decoder_.hasError()) {
+    while (decoder_ && !decoder_->isFinished() && !decoder_->hasError()) {
       if (!connection_->input_buffer_.empty()) {
         const std::size_t consumed =
-            decoder_.decode(connection_->input_buffer_, out);
+            decoder_->decode(connection_->input_buffer_, out);
         if (consumed != 0) {
           connection_->input_buffer_.erase(0, consumed);
         }
-        if (decoder_.hasError()) {
-          fail(HttpResult::Error::PARSE_ERROR, decoder_.getErrorMessage());
+        if (decoder_->hasError()) {
+          fail(HttpResult::Error::PARSE_ERROR, decoder_->getErrorMessage());
           return false;
         }
-        if (decoder_.isFinished()) {
+        if (decoder_->isFinished()) {
           markFinishedCleanly();
           return !out.empty();
         }
@@ -718,22 +725,20 @@ bool HttpStreamResponse::readChunk(std::string &out) {
         }
       }
 
-      const int count = connection_->read(buffer.data(), buffer.size());
-      if (count == 0) {
+      const IoResult count = connection_->read(buffer.data(), buffer.size());
+      if (!count) {
+        fail(IsTimeoutError(count.error())
+                 ? HttpResult::Error::TIMEOUT
+                 : HttpResult::Error::RECEIVE_SOCKET_ERROR,
+             "failed to read chunked HTTP body: " + count.error().message());
+        return false;
+      }
+      if (*count == 0) {
         fail(HttpResult::Error::RECEIVE_CLOSE_BY_PEER,
              "peer closed before chunked stream finished");
         return false;
       }
-      if (count < 0) {
-        const int err = errno;
-        fail(err == ETIMEDOUT || err == EAGAIN
-                 ? HttpResult::Error::TIMEOUT
-                 : HttpResult::Error::RECEIVE_SOCKET_ERROR,
-             "failed to read chunked HTTP body");
-        return false;
-      }
-      connection_->input_buffer_.append(buffer.data(),
-                                        static_cast<std::size_t>(count));
+      connection_->input_buffer_.append(buffer.data(), *count);
     }
     return false;
   }
@@ -744,8 +749,8 @@ bool HttpStreamResponse::readChunk(std::string &out) {
       return false;
     }
     if (!connection_->input_buffer_.empty()) {
-      const std::size_t take = static_cast<std::size_t>(std::min<u64>(
-          remaining_length_, connection_->input_buffer_.size()));
+      const std::size_t take = static_cast<std::size_t>(
+          std::min<u64>(remaining_length_, connection_->input_buffer_.size()));
       out.assign(connection_->input_buffer_.data(), take);
       connection_->input_buffer_.erase(0, take);
       remaining_length_ -= take;
@@ -756,22 +761,21 @@ bool HttpStreamResponse::readChunk(std::string &out) {
     }
     const std::size_t to_read = static_cast<std::size_t>(
         std::min<u64>(remaining_length_, buffer.size()));
-    const int count = connection_->read(buffer.data(), to_read);
-    if (count == 0) {
+    const IoResult count = connection_->read(buffer.data(), to_read);
+    if (!count) {
+      fail(IsTimeoutError(count.error())
+               ? HttpResult::Error::TIMEOUT
+               : HttpResult::Error::RECEIVE_SOCKET_ERROR,
+           "failed to read fixed-length HTTP body: " + count.error().message());
+      return false;
+    }
+    if (*count == 0) {
       fail(HttpResult::Error::RECEIVE_CLOSE_BY_PEER,
            "peer closed before Content-Length completed");
       return false;
     }
-    if (count < 0) {
-      const int err = errno;
-      fail(err == ETIMEDOUT || err == EAGAIN
-               ? HttpResult::Error::TIMEOUT
-               : HttpResult::Error::RECEIVE_SOCKET_ERROR,
-           "failed to read fixed-length HTTP body");
-      return false;
-    }
-    out.assign(buffer.data(), static_cast<std::size_t>(count));
-    remaining_length_ -= static_cast<u64>(count);
+    out.assign(buffer.data(), *count);
+    remaining_length_ -= static_cast<u64>(*count);
     if (remaining_length_ == 0) {
       markFinishedCleanly();
     }
@@ -783,25 +787,24 @@ bool HttpStreamResponse::readChunk(std::string &out) {
     out.swap(connection_->input_buffer_);
     return true;
   }
-  const int count = connection_->read(buffer.data(), buffer.size());
-  if (count == 0) {
+  const IoResult count = connection_->read(buffer.data(), buffer.size());
+  if (!count) {
+    fail(
+        IsTimeoutError(count.error()) ? HttpResult::Error::TIMEOUT
+                                      : HttpResult::Error::RECEIVE_SOCKET_ERROR,
+        "failed to read close-delimited HTTP body: " + count.error().message());
+    return false;
+  }
+  if (*count == 0) {
     markFinishedCleanly();
     return false;
   }
-  if (count < 0) {
-    const int err = errno;
-    fail(err == ETIMEDOUT || err == EAGAIN
-             ? HttpResult::Error::TIMEOUT
-             : HttpResult::Error::RECEIVE_SOCKET_ERROR,
-         "failed to read close-delimited HTTP body");
-    return false;
-  }
-  out.assign(buffer.data(), static_cast<std::size_t>(count));
+  out.assign(buffer.data(), *count);
   return true;
 }
 
 HttpStreamResponse::ptr HttpConnection::RecvResponseHeader(
-    const HttpConnection::ptr &connection, u64 body_idle_ms) {
+    const HttpConnection::ptr& connection, u64 body_idle_ms) {
   if (!connection || !connection->isConnected()) {
     return nullptr;
   }
@@ -828,30 +831,29 @@ HttpStreamResponse::ptr HttpConnection::RecvResponseHeader(
       }
     }
 
-    const int count = connection->read(buffer.data(), buffer.size());
-    if (count == 0) {
-      connection->reusable_ = false;
-      connection->setLastError(HttpResult::Error::RECEIVE_CLOSE_BY_PEER,
-                               "peer closed while reading HTTP response header");
-      return nullptr;
-    }
-    if (count < 0) {
-      const int err = errno;
+    const IoResult count = connection->read(buffer.data(), buffer.size());
+    if (!count) {
       connection->reusable_ = false;
       connection->setLastError(
-          err == ETIMEDOUT || err == EAGAIN
+          IsTimeoutError(count.error())
               ? HttpResult::Error::TIMEOUT
               : HttpResult::Error::RECEIVE_SOCKET_ERROR,
-          "failed to read HTTP response header");
+          "failed to read HTTP response header: " + count.error().message());
       return nullptr;
     }
-    connection->input_buffer_.append(buffer.data(),
-                                     static_cast<std::size_t>(count));
+    if (*count == 0) {
+      connection->reusable_ = false;
+      connection->setLastError(
+          HttpResult::Error::RECEIVE_CLOSE_BY_PEER,
+          "peer closed while reading HTTP response header");
+      return nullptr;
+    }
+    connection->input_buffer_.append(buffer.data(), *count);
   }
 }
 
 HttpStreamResponse::ptr HttpConnectionPool::sendStream(
-    const HttpRequest::ptr &request, const HttpTimeouts &timeouts) {
+    const HttpRequest::ptr& request, const HttpTimeouts& timeouts) {
   if (!request || is_https_) {
     return nullptr;
   }
@@ -863,11 +865,12 @@ HttpStreamResponse::ptr HttpConnectionPool::sendStream(
     request->setHeader("Host", vhost_);
   }
   SetSocketTimeouts(connection->getSocket(), timeouts.header_ms);
-  if (connection->sendRequest(request) <= 0) {
+  const IoResult sent = connection->sendRequest(request);
+  if (!sent || *sent == 0) {
     connection->reusable_ = false;
     return nullptr;
   }
   return HttpConnection::RecvResponseHeader(connection, timeouts.body_idle_ms);
 }
 
-} // namespace droplet::http
+}  // namespace droplet::http

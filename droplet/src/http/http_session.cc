@@ -1,11 +1,9 @@
-#include <charconv>
-#include <array>
-#include <droplet/http/http_session.h>
+#include "http/http_session.h"
 
 #include <droplet/logger/log.h>
 
 #include <array>
-#include <cerrno>
+#include <charconv>
 #include <utility>
 
 namespace droplet::http {
@@ -23,7 +21,8 @@ HttpSession::HttpSession(Socket::ptr socket, bool owner)
   input_buffer_.reserve(HttpRequestParser::GetHttpRequestBufferSize());
 }
 
-HttpRequest::Ptr HttpSession::recvRequest() {
+HttpRequest::ptr HttpSession::recvRequest() {
+  last_error_.clear();
   last_parse_error_ = HttpParseError::NONE;
   last_parse_error_message_.clear();
   HttpRequestParser parser;
@@ -35,9 +34,9 @@ HttpRequest::Ptr HttpSession::recvRequest() {
       const std::size_t consumed =
           parser.execute(input_buffer_.data(), buffered);
       if (parser.hasError()) {
+        last_error_ = std::make_error_code(std::errc::protocol_error);
         last_parse_error_ = parser.getError();
         last_parse_error_message_ = parser.getErrorMessage();
-        errno = EPROTO;
         DROPLET_LOG_DEBUG(HttpSessionLogger())
             << "HttpSession parse request failed: "
             << last_parse_error_message_;
@@ -50,28 +49,31 @@ HttpRequest::Ptr HttpSession::recvRequest() {
       }
     }
 
-    const int count = read(read_buffer.data(), read_buffer.size());
-    if (count <= 0) {
+    const IoResult count = read(read_buffer.data(), read_buffer.size());
+    if (!count) {
+      last_error_ = count.error();
       close();
       return nullptr;
     }
-    input_buffer_.append(read_buffer.data(), static_cast<std::size_t>(count));
+    if (*count == 0) {
+      close();
+      return nullptr;
+    }
+    input_buffer_.append(read_buffer.data(), *count);
   }
 }
 
-int HttpSession::sendResponse(const HttpResponse::Ptr &response) {
+IoResult HttpSession::sendResponse(const HttpResponse::ptr &response) {
   if (!response) {
-    errno = EINVAL;
-    return -1;
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
   return sendResponse(*response);
 }
 
-int HttpSession::sendResponse(const HttpResponse &response) {
+IoResult HttpSession::sendResponse(const HttpResponse &response) {
   const std::string data = response.toString();
   return writeFixSize(data.data(), data.size());
 }
-
 
 bool HttpSession::sendResponseHeader(const HttpResponse::ptr &response) {
   return response && sendResponseHeader(*response);
@@ -79,8 +81,8 @@ bool HttpSession::sendResponseHeader(const HttpResponse::ptr &response) {
 
 bool HttpSession::sendResponseHeader(const HttpResponse &response) {
   const std::string header = response.toHeaderString(false);
-  return writeFixSize(header.data(), header.size()) ==
-         static_cast<int>(header.size());
+  const IoResult res = writeFixSize(header.data(), header.size());
+  return res && *res == header.size();
 }
 
 bool HttpSession::writeChunk(std::string_view data) {
@@ -101,14 +103,14 @@ bool HttpSession::writeChunk(std::string_view data) {
   frame.append("\r\n");
   frame.append(data);
   frame.append("\r\n");
-  return writeFixSize(frame.data(), frame.size()) ==
-         static_cast<int>(frame.size());
+  const IoResult res = writeFixSize(frame.data(), frame.size());
+  return res && *res == frame.size();
 }
 
 bool HttpSession::finishChunked() {
   constexpr std::string_view kEnd = "0\r\n\r\n";
-  return writeFixSize(kEnd.data(), kEnd.size()) ==
-         static_cast<int>(kEnd.size());
+  const IoResult res = writeFixSize(kEnd.data(), kEnd.size());
+  return res && *res == kEnd.size();
 }
 
 } // namespace droplet::http

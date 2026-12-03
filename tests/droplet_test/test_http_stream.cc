@@ -1,5 +1,5 @@
 #include <droplet/http/http_connection.h>
-#include <droplet/http/http_parser.h>
+#include "http/http_parser.h"
 #include <droplet/http/http_server.h>
 #include <droplet/http/router.h>
 #include <droplet/scheduler/iomanager.h>
@@ -216,7 +216,9 @@ TEST(HttpStreamTest, SseReverseProxyStreamsTokensAndReusesPoolConnection) {
   req->setPath("/v1/chat/completions");
   req->setHeader("Host", "127.0.0.1");
   req->setBody("{\"model\":\"qwen\",\"stream\":true}");
-  ASSERT_GT(client_conn->sendRequest(req), 0);
+  const auto sent = client_conn->sendRequest(req);
+  ASSERT_TRUE(sent.has_value());
+  ASSERT_GT(*sent, 0u);
 
   auto stream = HttpConnection::RecvResponseHeader(client_conn, 5000);
   ASSERT_NE(stream, nullptr);

@@ -37,8 +37,7 @@ enum class HttpParseError : u8 {
  */
 class DROPLET_API HttpRequestParser {
 public:
-  using Ptr = std::shared_ptr<HttpRequestParser>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<HttpRequestParser>;
 
   static constexpr std::size_t kDefaultBufferSize = 4 * 1024;
   static constexpr std::size_t kMaxHeaderSize = 64 * 1024;
@@ -57,7 +56,7 @@ public:
   [[nodiscard]] const std::string &getErrorMessage() const noexcept {
     return error_message_;
   }
-  [[nodiscard]] const HttpRequest::Ptr &getData() const noexcept {
+  [[nodiscard]] const HttpRequest::ptr &getData() const noexcept {
     return data_;
   }
   [[nodiscard]] u64 getContentLength() const noexcept {
@@ -79,7 +78,7 @@ private:
   std::size_t parse(std::string_view data);
   void setError(HttpParseError error, std::string message);
 
-  HttpRequest::Ptr data_;
+  HttpRequest::ptr data_;
   HttpParseError error_{HttpParseError::NONE};
   std::string error_message_;
   u64 content_length_{0};
@@ -94,8 +93,7 @@ private:
  */
 class DROPLET_API HttpResponseParser {
 public:
-  using Ptr = std::shared_ptr<HttpResponseParser>;
-  using ptr = Ptr;
+  using ptr = std::shared_ptr<HttpResponseParser>;
 
   static constexpr std::size_t kDefaultBufferSize = 4 * 1024;
   static constexpr std::size_t kMaxHeaderSize = 64 * 1024;
@@ -119,7 +117,7 @@ public:
   [[nodiscard]] const std::string &getErrorMessage() const noexcept {
     return error_message_;
   }
-  [[nodiscard]] const HttpResponse::Ptr &getData() const noexcept {
+  [[nodiscard]] const HttpResponse::ptr &getData() const noexcept {
     return data_;
   }
   [[nodiscard]] u64 getContentLength() const noexcept {
@@ -145,7 +143,7 @@ private:
   std::size_t parse(std::string_view data, bool eof);
   void setError(HttpParseError error, std::string message);
 
-  HttpResponse::Ptr data_;
+  HttpResponse::ptr data_;
   HttpMethod request_method_{HttpMethod::GET};
   HttpParseError error_{HttpParseError::NONE};
   std::string error_message_;

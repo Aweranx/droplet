@@ -44,13 +44,16 @@ class EchoTcpServer final : public TcpServer {
     SocketStream stream(std::move(client));
     std::array<char, 256> buffer{};
     while (true) {
-      const int count = stream.read(buffer.data(), buffer.size());
-      if (count == 0) {
+      const auto count = stream.read(buffer.data(), buffer.size());
+      if (count && *count == 0) {
         break;
       }
-      if (count < 0 ||
-          stream.writeFixSize(buffer.data(), static_cast<std::size_t>(count)) !=
-              count) {
+      if (!count) {
+        ok = false;
+        break;
+      }
+      const auto written = stream.writeFixSize(buffer.data(), *count);
+      if (!written || *written != *count) {
         ok = false;
         break;
       }
@@ -100,10 +103,10 @@ TEST(TcpServerTest, EchoesDataAndStopsAcceptLoop) {
   SocketStream stream(client);
   const std::string message = "hello from TcpServer test";
   ASSERT_EQ(stream.writeFixSize(message.data(), message.size()),
-            static_cast<int>(message.size()));
+            message.size());
   std::string response(message.size(), '\0');
   ASSERT_EQ(stream.readFixSize(response.data(), response.size()),
-            static_cast<int>(response.size()));
+            response.size());
   EXPECT_EQ(response, message);
   stream.close();
 
@@ -144,14 +147,13 @@ TEST(TcpServerTest, HandlesConcurrentClientsAndGracefulStop) {
       sock->setRecvTimeout(1000);
       SocketStream stream(sock);
       const std::string payload = "client-" + std::to_string(i);
-      if (stream.writeFixSize(payload.data(), payload.size()) !=
-          static_cast<int>(payload.size())) {
+      const auto written = stream.writeFixSize(payload.data(), payload.size());
+      if (!written || *written != payload.size()) {
         return;
       }
       std::string reply(payload.size(), '\0');
-      if (stream.readFixSize(reply.data(), reply.size()) ==
-              static_cast<int>(reply.size()) &&
-          reply == payload) {
+      const auto read_res = stream.readFixSize(reply.data(), reply.size());
+      if (read_res && *read_res == reply.size() && reply == payload) {
         client_ok.fetch_add(1, std::memory_order_relaxed);
       }
     });
@@ -175,13 +177,15 @@ TEST(TcpServerTest, ReportsInvalidBindAndRequiresAListener) {
 
   std::vector<Address::ptr> addresses{nullptr};
   std::vector<Address::ptr> failures;
-  EXPECT_FALSE(server->bind(addresses, failures));
+  const auto bind_res = server->bind(addresses, failures);
+  ASSERT_FALSE(bind_res.has_value());
+  EXPECT_EQ(bind_res.error(), std::errc::invalid_argument);
   ASSERT_EQ(failures.size(), 1u);
   EXPECT_EQ(failures.front(), nullptr);
 
-  errno = 0;
-  EXPECT_FALSE(server->start());
-  EXPECT_EQ(errno, EINVAL);
+  const auto start_res = server->start();
+  ASSERT_FALSE(start_res.has_value());
+  EXPECT_EQ(start_res.error(), std::errc::invalid_argument);
 }
 
 TEST(TcpServerTest, StopBeforeStartClosesBoundListeners) {

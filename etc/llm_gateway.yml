@@ -1,0 +1,40 @@
+# llm_gateway 业务网关配置文件（独立于 droplet 核心库配置）
+# 上游推理节点（如 llama-server）通过控制面 HTTP API 动态注册与心跳保活，
+# 不在配置文件中写死节点地址。
+
+gateway:
+  # 监听地址与端口
+  host: "0.0.0.0"
+  port: 8943
+  name: "droplet-llm-gateway"
+  keep_alive: true
+
+  # 调度线程配置
+  workers:
+    io_threads: 4
+    accept_threads: 1
+
+  # 推理节点动态注册与心跳保活配置（控制面）
+  registry:
+    # 节点注册/心跳 API 前缀（如 POST /internal/backends/register）
+    api_prefix: "/internal/backends"
+    # 节点心跳超时时间（毫秒）；超时未续约将摘除该节点并清理其 KV-Cache 路由索引
+    heartbeat_ttl_ms: 15000
+    # 后台巡检摘除失活节点的周期（毫秒）
+    evict_interval_ms: 5000
+    # 可选：控制面注册鉴权 Token（留空表示不校验）
+    auth_token: ""
+
+  # 上游流式代理分级超时（毫秒）
+  timeouts:
+    connect_ms: 3000
+    # 首包 / TTFT 超时（Prefill 阶段可能较长）
+    header_ms: 30000
+    # 流式 Decode 阶段相邻 chunk 间最大空闲时间
+    body_idle_ms: 30000
+
+  # 上游连接池默认配置（每个动态注册的推理节点独立建池，下线时自动销毁）
+  upstream_pool:
+    max_size: 32
+    max_alive_ms: 60000
+    max_requests: 1000

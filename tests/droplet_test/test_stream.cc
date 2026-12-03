@@ -62,11 +62,11 @@ TEST(SocketStreamTest, RawBufferRoundTripAndAddresses) {
 
   const std::string message = "socket stream raw message";
   ASSERT_EQ(client_stream.writeFixSize(message.data(), message.size()),
-            static_cast<int>(message.size()));
+            message.size());
 
   std::string received(message.size(), '\0');
   ASSERT_EQ(server_stream.readFixSize(received.data(), received.size()),
-            static_cast<int>(message.size()));
+            message.size());
   EXPECT_EQ(received, message);
 }
 
@@ -84,12 +84,12 @@ TEST(SocketStreamTest, ByteArrayUsesScatterGatherBuffers) {
   outgoing->writeStringWithoutLength(message);
   outgoing->setPosition(0);
   ASSERT_EQ(client_stream.writeFixSize(outgoing, message.size()),
-            static_cast<int>(message.size()));
+            message.size());
   EXPECT_EQ(outgoing->getReadSize(), 0u);
 
   auto incoming = std::make_shared<ByteArray>(2);
   ASSERT_EQ(server_stream.readFixSize(incoming, message.size()),
-            static_cast<int>(message.size()));
+            message.size());
   EXPECT_EQ(incoming->getPosition(), message.size());
   incoming->setPosition(0);
   EXPECT_EQ(incoming->toString(), message);
@@ -116,8 +116,12 @@ TEST(StreamTest, FixedSizeReadAndWriteRejectNullByteArray) {
   ASSERT_NE(sockets.server, nullptr);
 
   SocketStream stream(sockets.client);
-  EXPECT_EQ(stream.readFixSize(ByteArray::ptr{}, 1), -1);
-  EXPECT_EQ(stream.writeFixSize(ByteArray::ptr{}, 1), -1);
+  const auto read_res = stream.readFixSize(ByteArray::ptr{}, 1);
+  ASSERT_FALSE(read_res.has_value());
+  EXPECT_EQ(read_res.error(), std::errc::invalid_argument);
+  const auto write_res = stream.writeFixSize(ByteArray::ptr{}, 1);
+  ASSERT_FALSE(write_res.has_value());
+  EXPECT_EQ(write_res.error(), std::errc::invalid_argument);
 }
 
 TEST(SocketStreamTest, RpcBinaryFrameRoundTripOverIOManager) {
@@ -143,12 +147,12 @@ TEST(SocketStreamTest, RpcBinaryFrameRoundTripOverIOManager) {
 
     // 模拟 RPC 协议帧：[4 字节大端 body 长度][Varint request_id + String payload]
     auto header = std::make_shared<ByteArray>(4);
-    ASSERT_EQ(stream.readFixSize(header, 4), 4);
+    ASSERT_EQ(stream.readFixSize(header, 4), 4u);
     header->setPosition(0);
     const u32 body_len = header->readFuint32();
 
     auto body = std::make_shared<ByteArray>(8);
-    ASSERT_EQ(stream.readFixSize(body, body_len), static_cast<int>(body_len));
+    ASSERT_EQ(stream.readFixSize(body, body_len), body_len);
     body->setPosition(0);
     const u64 req_id = body->readUint64();
     const std::string method = body->readStringVint();
@@ -173,7 +177,7 @@ TEST(SocketStreamTest, RpcBinaryFrameRoundTripOverIOManager) {
     frame->writeStringWithoutLength(body->toString());
     frame->setPosition(0);
     ASSERT_EQ(stream.writeFixSize(frame, frame->getSize()),
-              static_cast<int>(frame->getSize()));
+              frame->getSize());
   });
 
   ASSERT_EQ(server_future.wait_for(2s), std::future_status::ready);

@@ -9,9 +9,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace droplet {
@@ -27,6 +29,7 @@ class DROPLET_API TcpServer : public std::enable_shared_from_this<TcpServer>,
                               public Noncopyable {
  public:
   using ptr = std::shared_ptr<TcpServer>;
+  using Result = std::expected<void, std::error_code>;
 
   static constexpr u64 kDefaultRecvTimeoutMs = 120'000;
 
@@ -35,19 +38,19 @@ class DROPLET_API TcpServer : public std::enable_shared_from_this<TcpServer>,
                      IOManager* accept_worker = IOManager::GetThis());
   virtual ~TcpServer();
 
-  /** @brief 绑定并监听单个地址。 */
-  virtual bool bind(const Address::ptr& address);
+  /** @brief 绑定并监听单个地址；失败时通过 std::error_code 返回原因。 */
+  virtual Result bind(const Address::ptr& address);
 
   /**
    * @brief 以全有或全无（all-or-nothing）方式绑定并监听多个地址。
    * @param[in] addresses 待监听地址列表。
    * @param[out] failures 绑定或监听失败的地址列表。
    */
-  virtual bool bind(const std::vector<Address::ptr>& addresses,
-                    std::vector<Address::ptr>& failures);
+  virtual Result bind(const std::vector<Address::ptr>& addresses,
+                      std::vector<Address::ptr>& failures);
 
   /** @brief 为每个监听 socket 启动 accept 协程；重复调用幂等。 */
-  virtual bool start();
+  virtual Result start();
 
   /**
    * @brief 停止接收新连接并关闭所有监听 socket；重复调用幂等。

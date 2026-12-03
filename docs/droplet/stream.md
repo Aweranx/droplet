@@ -33,7 +33,7 @@ SocketStream::write -> Socket::send(iovec) ══ TCP ══▶ SocketStream::re
 
 ## 架构
 
-模块头文件位于 `include/droplet/stream/`（`bytearray.h`、`stream.h`、`socket_stream.h`），实现位于 `src/stream/`（`bytearray.cc`、`stream.cc`、`socket_stream.cc`），单元测试位于 `tests/gtest/test_bytearray.cc` 与 `tests/gtest/test_stream.cc`：
+模块头文件位于 `include/droplet/stream/`（`bytearray.h`、`stream.h`、`socket_stream.h`），实现位于 `src/stream/`（`bytearray.cc`、`stream.cc`、`socket_stream.cc`），单元测试位于 `tests/droplet_test/test_bytearray.cc` 与 `tests/droplet_test/test_stream.cc`：
 
 ### `ByteArray`（链式序列化缓冲区）
 
@@ -48,8 +48,12 @@ SocketStream::write -> Socket::send(iovec) ══ TCP ══▶ SocketStream::re
 
 ### `Stream`（统一字节流抽象基类）
 
+- 统一使用 C++23 值返回错误类型 `using IoResult = std::expected<std::size_t, std::error_code>;`：
+  - 有值且 `> 0`：实际读写字节数；
+  - 有值且 `== 0`：对端正常关闭（EOF）或请求长度为 `0`；
+  - `std::unexpected(std::error_code)`：I/O 或参数错误（不依赖全局 `errno`）。
 - 定义 4 个纯虚原子操作：`read(void*, len)`、`read(ByteArray::ptr, len)`、`write(const void*, len)`、`write(ByteArray::ptr, len)` 以及 `close()`。
-- 在基类中统一实现 `readFixSize` / `writeFixSize`（原始缓冲与 `ByteArray::ptr` 双重载），屏蔽底层单次读写不完整问题；遇对端关闭（返回 `0`）或出错（返回 `< 0`）立即终止并返回该值。
+- 在基类中统一实现 `readFixSize` / `writeFixSize`（原始缓冲与 `ByteArray::ptr` 双重载），屏蔽底层单次读写不完整问题；遇对端关闭（`0`）或出错（`unexpected`）立即终止并返回。
 
 ### `SocketStream`（无缓冲 Socket 适配器）
 
@@ -92,9 +96,10 @@ SocketStream::write -> Socket::send(iovec) ══ TCP ══▶ SocketStream::re
 - `clear()` 释放 `root_->next` 之后的所有扩展节点，保留 `root_` 本身并将 `position_ = 0`、`size_ = 0`、`capacity_ = base_size_`，便于长连接复用同一个 `ByteArray` 对象减少首块分配。
 - `setPosition(pos)` 允许将游标设到 `[0, capacity_]` 任意位置（超界抛 `std::out_of_range`）；当 `pos > size_` 时同步抬升 `size_ = pos`（供 `SocketStream::read(ByteArray::ptr)` 在 `recvmsg` 写入后直接推进 `size_`）。
 
-### `SocketStream` 长度保护与 `owner_` 生命周期
+### `SocketStream` 错误边界与 `owner_` 生命周期
 
-- `SocketStream::read/write(void*, length)` 检查 `length <= ssize_t::max()`（超界置 `errno = EMSGSIZE` 返回 `-1`）；`isConnected()` 为假或空指针直接返回 `-1`。
+- `SocketStream` 在接触底层 POSIX `Socket::recv`/`send` 的唯一边界处通过 `CaptureSocketError()` 捕获 `errno` 并转为 `std::error_code` 返回，模块内不写入全局 `errno`。
+- `read`/`write` 校验连接状态与参数合法性：未连接返回 `std::errc::not_connected`，空指针返回 `std::errc::invalid_argument`，`length > ssize_t::max()` 返回 `std::errc::message_size`。
 - `owner_ = false` 允许在某个作用域内临时用 `SocketStream` 包装已有 `Socket::ptr` 做读写，离开作用域时不关闭底层连接。
 
 ### 使用示例
@@ -116,7 +121,9 @@ frame->setPosition(0);
 
 // 2. 通过 SocketStream 零拷贝分散聚集发送（自动处理短写）
 droplet::SocketStream stream(connected_socket);
-stream.writeFixSize(frame, frame->getSize());
+if (const auto res = stream.writeFixSize(frame, frame->getSize()); !res) {
+  // res.error() 为 std::error_code，可直接读取 res.error().message()
+}
 ```
 
 ---
@@ -134,4 +141,3 @@ stream.writeFixSize(frame, frame->getSize());
 
 - **补齐 `write(ByteArray&)` 直接追加**：当前把一个 `ByteArray` 拼入另一个 `ByteArray`（如加帧头）需先 `toString()`，后续可增加 `write(const ByteArray&, std::size_t)` 直接按 `iovec` 拷贝。
 - **`ZlibStream` 压缩流扩展**：依托 `Stream` 基类与仓库已集成的 `zlib`，后续如需 HTTP `gzip` / `deflate` 压缩或 RPC 载荷压缩，可直接派生 `ZlibStream`。
-- **超大流长度返回值类型**：`Stream::read` / `write` / `readFixSize` / `writeFixSize` 当前返回 `int`（沿用 Sylar 风格），若未来单次固定读写超过 2GB，可评估统一改为 `ssize_t`。

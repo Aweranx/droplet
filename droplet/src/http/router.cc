@@ -1,5 +1,9 @@
 #include <droplet/http/router.h>
 
+#include "http/http_session.h"
+
+#include "http/http_session.h"
+
 #include <mutex>
 #include <utility>
 

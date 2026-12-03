@@ -1,4 +1,4 @@
-#include <droplet/http/http_session.h>
+#include "http/http_session.h"
 #include <droplet/socket/address.h>
 #include <droplet/socket/socket.h>
 #include <droplet/stream/socket_stream.h>
@@ -46,7 +46,7 @@ TEST(HttpSessionTest, ReceivesPipelinedRequestsAndSendsAResponse) {
       "POST /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
       "Content-Length: 5\r\n\r\nhello";
   ASSERT_EQ(client_stream.writeFixSize(requests.data(), requests.size()),
-            static_cast<int>(requests.size()));
+            requests.size());
 
   const auto first = session.recvRequest();
   ASSERT_NE(first, nullptr);
@@ -65,11 +65,11 @@ TEST(HttpSessionTest, ReceivesPipelinedRequestsAndSendsAResponse) {
   response->setStatus(droplet::http::HttpStatus::CREATED);
   response->setBody("world");
   const std::string expected = response->toString();
-  ASSERT_EQ(session.sendResponse(response), static_cast<int>(expected.size()));
+  ASSERT_EQ(session.sendResponse(response), expected.size());
 
   std::string received(expected.size(), '\0');
   ASSERT_EQ(client_stream.readFixSize(received.data(), received.size()),
-            static_cast<int>(received.size()));
+            received.size());
   EXPECT_EQ(received, expected);
 }
 
@@ -83,9 +83,10 @@ TEST(HttpSessionTest, ClosesConnectionOnMalformedRequest) {
   const std::string malformed =
       "BREW /coffee HTTP/1.1\r\nHost: localhost\r\n\r\n";
   ASSERT_EQ(client_stream.writeFixSize(malformed.data(), malformed.size()),
-            static_cast<int>(malformed.size()));
+            malformed.size());
 
   EXPECT_EQ(session.recvRequest(), nullptr);
+  EXPECT_EQ(session.getLastError(), std::errc::protocol_error);
   EXPECT_EQ(session.getLastParseError(),
             droplet::http::HttpParseError::INVALID_METHOD);
   EXPECT_FALSE(session.getLastParseErrorMessage().empty());
