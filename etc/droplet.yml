@@ -97,3 +97,23 @@ mysql:
   # 专用 DB 线程池（droplet::db::DbExecutor）
   executor:
     threads: 4
+
+# ============================================================
+# Redis 模块（droplet/include/droplet/redis.h）
+# ============================================================
+redis:
+  # [预留项] Docker Redis 7.4 连接参数（原生 RESP2 协议，零第三方库依赖）
+  host: "127.0.0.1"
+  port: 6379
+  password: ""
+  db: 0
+  connect_timeout_ms: 3000
+  io_timeout_ms: 5000
+  # 连接池参数（droplet::redis::RedisPoolConfig）
+  pool:
+    min_idle: 0
+    max_size: 16
+    acquire_timeout_ms: 3000
+    idle_timeout_ms: 60000
+    max_lifetime_ms: 3600000
+    ping_idle_threshold_ms: 30000
