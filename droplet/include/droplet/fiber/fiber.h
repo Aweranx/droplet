@@ -4,7 +4,6 @@
 #include <droplet/types.h>
 
 #include <cstddef>
-#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -37,7 +36,7 @@ class Scheduler;
  *          回调抛出未捕获异常时进入 EXCEPT，异常不跨栈传播，
  *          可通过 rethrowException 重抛。
  */
- // 对外提供的API：切换状态、获取异常
+// 对外提供的API：切换状态、获取异常
 class DROPLET_API Fiber final : public std::enable_shared_from_this<Fiber>,
                                 public Noncopyable {
  public:

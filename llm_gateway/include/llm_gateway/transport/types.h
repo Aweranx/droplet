@@ -25,7 +25,9 @@ using HeaderMap = std::map<std::string, std::string, HeaderLess>;
 struct HttpRequestData {
   std::string method, path, query;
   HeaderMap headers;
-  std::string body;
+  // 只读零拷贝视图：调用方需保证底层请求缓冲在本次同步/协程 handle() 期间存活。
+  std::string_view body{};
+  std::string client_id{};
 };
 
 // 分别限制连接、响应头等待和正文读取空闲时间，不是整个推理请求的总时限。

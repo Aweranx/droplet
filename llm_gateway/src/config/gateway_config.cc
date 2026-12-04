@@ -43,6 +43,18 @@ std::expected<GatewayConfig, std::error_code> LoadGatewayConfig(
     positive(g, "port", c.port);
     read(g, "name", c.name);
     read(g, "keep_alive", c.keep_alive);
+    auto auth = section(g, "auth");
+    read(auth, "enabled", c.auth.enabled);
+    read(auth, "token_salt", c.auth.token_salt);
+    auto db = section(g, "database");
+    read(db, "enabled", c.database.enabled);
+    read(db, "host", c.database.host);
+    read(db, "user", c.database.user);
+    read(db, "password", c.database.password);
+    read(db, "database", c.database.database);
+    positive(db, "port", c.database.port);
+    positive(db, "pool_max_size", c.database.pool_max_size);
+    positive(db, "executor_threads", c.database.executor_threads);
     auto w = section(g, "workers");
     positive(w, "io_threads", c.workers.io_threads);
     positive(w, "accept_threads", c.workers.accept_threads);

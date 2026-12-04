@@ -2,10 +2,19 @@
 # 上下文切换汇编由 Boost::context 目标构建，主库只收集 C/C++ 源码。
 file(GLOB_RECURSE DROPLET_SOURCES CONFIGURE_DEPENDS *.cpp *.cc *.c)
 file(GLOB_RECURSE DROPLET_HEADERS CONFIGURE_DEPENDS *.h *.hpp)
+if(NOT DROPLET_WITH_MYSQL)
+    list(FILTER DROPLET_SOURCES EXCLUDE REGEX "/src/db/mysql/")
+endif()
 
 # 将全部源码构建为静态库，并让头文件在 IDE 的目标视图中可见。
 add_library(droplet STATIC ${DROPLET_SOURCES} ${DROPLET_HEADERS})
 add_library(droplet::droplet ALIAS droplet)
+if(DROPLET_WITH_MYSQL)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(DROPLET_MYSQLCLIENT REQUIRED IMPORTED_TARGET mysqlclient)
+    target_link_libraries(droplet PRIVATE PkgConfig::DROPLET_MYSQLCLIENT)
+    target_compile_definitions(droplet PUBLIC DROPLET_WITH_MYSQL=1)
+endif()
 
 redefine_file_macro("${DROPLET_SOURCES}")
 

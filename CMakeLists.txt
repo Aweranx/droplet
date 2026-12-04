@@ -26,6 +26,7 @@ include(CMakePackageConfigHelpers)
 # 控制可选子模块是否参与构建。
 option(DROPLET_BUILD_EXAMPLES "Build examples" ON)
 option(DROPLET_BUILD_TESTS    "Build tests"    ON)
+option(DROPLET_WITH_MYSQL "Enable MySQL driver via libmysqlclient" ON)
 option(DROPLET_BUILD_TOOLS    "Build tools"    ON)
 option(DROPLET_BUILD_GATEWAY  "Build LLM gateway" ON)
 
@@ -53,11 +54,11 @@ include(cmake/functions.cmake)
 # 主库始终参与构建；测试和工具按对应开关选择性加入。
 add_subdirectory(cmake/boost-context)
 add_subdirectory(droplet)
-if(DROPLET_BUILD_EXAMPLES)
-    add_subdirectory(examples)
-endif()
 if(DROPLET_BUILD_GATEWAY AND EXISTS "${PROJECT_SOURCE_DIR}/llm_gateway/CMakeLists.txt")
     add_subdirectory(llm_gateway)
+endif()
+if(DROPLET_BUILD_EXAMPLES)
+    add_subdirectory(examples)
 endif()
 if(DROPLET_BUILD_TESTS)
     # 启用 CTest，并注册 tests 目录中定义的测试用例（涵盖 droplet_test 与 llm_gateway_test）。

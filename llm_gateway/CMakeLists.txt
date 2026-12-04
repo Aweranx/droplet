@@ -1,9 +1,14 @@
 find_package(Threads REQUIRED)
 
 set(LLM_GATEWAY_SOURCES
+    src/router/conversation_registry.cc
+    src/auth/auth_service.cc
+    src/auth/user_store.cc
+    src/auth/mysql_user_store.cc
     src/backend/backend_registry.cc
     src/config/gateway_config.cc
     src/middleware/middleware.cc
+    src/proxy/forward.cc
     src/proxy/control_plane.cc
     src/proxy/gateway_proxy.cc
     src/router/kv_prefix_router.cc

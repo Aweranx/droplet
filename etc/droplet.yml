@@ -70,3 +70,30 @@ http:
     pool_max_size: 32
     pool_max_alive_ms: 60000
     pool_max_requests: 1000
+
+# ============================================================
+# DB / MySQL 模块（droplet/include/droplet/db/）
+# ============================================================
+mysql:
+  # [预留项] Docker MySQL 8.4 连接参数（注意使用 127.0.0.1 走 TCP，避免 localhost 找 unix socket）
+  host: "127.0.0.1"
+  port: 3306
+  user: "droplet"
+  password: ""
+  database: "droplet"
+  charset: "utf8mb4"
+  connect_timeout_ms: 5000
+  read_timeout_ms: 30000
+  write_timeout_ms: 30000
+  get_server_public_key: true
+  # 通用连接池参数（droplet::db::PoolConfig）
+  pool:
+    min_idle: 0
+    max_size: 8
+    acquire_timeout_ms: 5000
+    idle_timeout_ms: 60000
+    max_lifetime_ms: 3600000
+    ping_idle_threshold_ms: 30000
+  # 专用 DB 线程池（droplet::db::DbExecutor）
+  executor:
+    threads: 4

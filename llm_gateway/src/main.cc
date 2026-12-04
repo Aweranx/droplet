@@ -1,4 +1,6 @@
 #include <pthread.h>
+#include "llm_gateway/auth/auth_service.h"
+#include "llm_gateway/auth/mysql_user_store.h"
 
 #include <csignal>
 #include <iostream>
@@ -8,46 +10,7 @@
 #include "llm_gateway/router/kv_prefix_router.h"
 #include "llm_gateway/transport/droplet_adapter.h"
 
-/*
- * Usage：以下命令均在仓库根目录执行，使用默认配置（控制面 auth_token 为空）。
- *
- * 1. 构建并启动网关（终端 A）：
- *    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
- *    cmake --build build --target llm_gateway --parallel 8
- *    ./bin/llm_gateway/llm_gateway etc/llm_gateway.yml
- *
- * 2. 启动模拟推理 node（终端 B，无需下载模型，仅依赖 Python 3 标准库）：
- *    python3 examples/llm_gateway_mock_node.py --port 18081
- *
- * 3. 注册节点并持续发心跳（终端 C）：
-     curl -sS http://127.0.0.1:8080/healthz
-     curl -sS http://127.0.0.1:8080/internal/backends/register \
-       -H 'Content-Type: application/json' \
-       -d '{"id":"mock-1","origin":"http://127.0.0.1:18081","models":["mock-model"]}'
-     while sleep 5; do
-       curl -sS -X POST http://127.0.0.1:8080/internal/backends/mock-1/heartbeat
-     done
- *    默认租约为 15 秒，测试期间保留此循环；过期后需要重新注册。
- *
- * 4. 测试接口（终端 D）：
-     curl -sS http://127.0.0.1:8080/internal/backends
-    curl -sS http://127.0.0.1:8080/v1/completions \
-       -H 'Content-Type: application/json' \
-     -d '{"model":"mock-model","prompt":"你好","stream":false}'
-     curl -N -sS http://127.0.0.1:8080/v1/chat/completions \
-       -H 'Content-Type: application/json' \
-      -d '{"model":"mock-model","messages":[{"role":"user","content":"你好"}],"stream":true}'
- *    普通请求返回完整 JSON；流式请求每约 300ms 输出一段 data，最后为 [DONE]。
- *    curl 的 -N 禁止输出缓冲，便于观察分片到达。
- *
- * 5. 注销节点：先在终端 C 按 Ctrl+C 停止心跳，然后执行：
- *    curl -sS -X DELETE http://127.0.0.1:8080/internal/backends/mock-1
- *    再请求 mock-model 应返回 503；退出网关和模拟节点分别按 Ctrl+C。
- *
- * 若配置了 registry.auth_token，管理接口的 curl 需添加
- * -H 'Authorization: Bearer <token>'；/healthz 不需要鉴权。
- * 模拟节点只验证转发链路，不进行真实推理，也不模拟 KV Cache。
- */
+
 int main(int argc, char** argv) {
   namespace gw = llm_gateway;
   namespace http = droplet::http;
@@ -80,6 +43,24 @@ int main(int argc, char** argv) {
   }
 
   // 先构造业务依赖，再创建调度器，确保调度线程退出后依赖对象才析构。
+  std::unique_ptr<gw::UserStore> users;
+#ifdef DROPLET_WITH_MYSQL
+  if (cfg->database.enabled) {
+    users = std::make_unique<gw::MysqlUserStore>(cfg->database);
+    if (auto schema = users->ensureSchema(); !schema) {
+      std::cerr << "gateway_users: " << schema.error().message() << '\n';
+      return 1;
+    }
+  }
+#endif
+  std::optional<gw::ClientAuthMiddleware> client_auth;
+  std::optional<gw::AuthService> auth;
+  if (cfg->auth.enabled) {
+    if (!users) users = std::make_unique<gw::MemoryUserStore>();
+    auth.emplace(*users, cfg->auth.token_salt);
+    client_auth.emplace(*users);
+  }
+
   gw::DropletUpstreamClientFactory factory;
   gw::BackendRegistry registry(factory, cfg->upstream_pool,
                                cfg->registry.heartbeat_ttl);
@@ -97,7 +78,20 @@ int main(int argc, char** argv) {
   // 在路由入口适配 droplet 的请求和响应，核心业务只依赖网关传输接口。
   auto inference = [&](http::HttpContext& ctx) {
     gw::DropletResponseSink sink(ctx);
-    proxy.handle(gw::fromDroplet(*ctx.request()), sink);
+    auto request = gw::fromDroplet(*ctx.request());
+    if (client_auth) {
+      auto client = client_auth->authenticate(request);
+      if (!client) {
+        sink.sendJson(client.error(),
+                      client.error() == 500
+                          ? R"({"error":"user store unavailable"})"
+                          : R"({"error":"unauthorized"})");
+        return;
+      }
+      request.client_id = std::move(*client);
+      request.headers.erase("Authorization");
+    }
+    proxy.handle(std::move(request), sink);
   };
   auto management = [&](http::HttpContext& ctx) {
     gw::DropletResponseSink sink(ctx);
@@ -105,11 +99,25 @@ int main(int argc, char** argv) {
   };
   routes->post("/v1/completions", inference);
   routes->post("/v1/chat/completions", inference);
+  routes->get("/v1/models", inference);
+  routes->get("/v1/stream", inference);
+  routes->del("/v1/stream", inference);
+  if (auth) {
+    auto credentials = [&](http::HttpContext& ctx) {
+      gw::DropletResponseSink sink(ctx);
+      auth->handle(gw::fromDroplet(*ctx.request()), sink);
+    };
+    routes->post("/v1/auth/register", credentials);
+    routes->post("/v1/auth/login", credentials);
+  }
   const auto& prefix = cfg->registry.api_prefix;
   routes->get("/healthz", management);
+  routes->get("/internal/metrics", management);
+  routes->get(prefix + "/:id/metrics", management);
   routes->get(prefix, management);
   routes->post(prefix + "/register", management);
   routes->post(prefix + "/:id/heartbeat", management);
+  routes->post(prefix + "/:id/evict", management);
   routes->del(prefix + "/:id", management);
 
   auto started = server->bind(addr).and_then([&] { return server->start(); });

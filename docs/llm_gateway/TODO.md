@@ -5,3 +5,13 @@
 - 每次推理node发送心跳包时，将自己维护的Conversation ID也一并发来
 - KvPrefixRouter要和Conversation ID协作，防止因为二者的过载策略不同导致node空跑，算力浪费
 
+## 业务
+- 登录操作，数据库配置，droplet完成数据库接口
+- GatewayProxy与用户客户端的鉴权中间件
+
+
+## 接口
+- 上游推理node的metrics的接口
+- 给用户列出所有可用模型的接口
+
+网关根据client生成不重复的会话id，然后维护一个client到id

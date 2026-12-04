@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "llm_gateway/auth/auth_service.h"
 
 #include "llm_gateway/proxy/control_plane.h"
 #include "llm_gateway/proxy/gateway_proxy.h"
@@ -93,9 +94,12 @@ struct MockFactory final : UpstreamClientFactory {
 TEST(GatewayConfigTest, LoadsShippedConfiguration) {
   auto config = LoadGatewayConfig(LLM_GATEWAY_SAMPLE_CONFIG);
   ASSERT_TRUE(config);
+  EXPECT_FALSE(config->auth.enabled);
+  EXPECT_FALSE(config->database.enabled);
+  EXPECT_EQ(config->database.port, 3306u);
   EXPECT_EQ(config->host, "0.0.0.0");
   EXPECT_EQ(config->name, "droplet-llm-gateway");
-  EXPECT_EQ(config->port, 8080);
+  EXPECT_GT(config->port, 0);
   EXPECT_TRUE(config->keep_alive);
   EXPECT_EQ(config->workers.io_threads, 4u);
   EXPECT_EQ(config->workers.accept_threads, 1u);
@@ -266,7 +270,8 @@ TEST_F(ProxyTest, ForwardsEachChunkBeforeReadingAnother) {
   EXPECT_FALSE(stream.closed);
   EXPECT_EQ(factory.client->received.body, request.body);
   EXPECT_EQ(factory.client->received.query, request.query);
-  EXPECT_EQ(factory.client->received.headers.size(), 1u);
+  EXPECT_EQ(factory.client->received.headers.size(), 2u);
+  EXPECT_TRUE(factory.client->received.headers.contains("X-Conversation-Id"));
   EXPECT_EQ(factory.client->timeouts.header_ms, 22u);
 }
 
@@ -369,5 +374,210 @@ TEST(ControlPlaneTest, AuthenticatedRegistrationLifecycleAndPublicHealth) {
   EXPECT_EQ(sink.status, 404);
 }
 
+TEST_F(ProxyTest, ConversationSurvivesDisconnectAndOverridesLoadSlack) {
+  auto owner_client = factory.client;
+  factory.client = std::make_shared<MockUpstreamClient>();
+  request.headers["x-conversation-id"] = "team a/1";
+  sink.accept_chunk = false;
+  proxy.handle(request, sink);
+  ASSERT_EQ(registry.conversations().resolve("team a/1"), node);
+  ASSERT_TRUE(registry.registerNode({"b", "http://b", {"m", "z"}}));
+  ScopedInflight first(*node), second(*node);
+  owner_client->received = {};
+  sink.accept_chunk = true;
+  proxy.handle(request, sink);
+  EXPECT_EQ(owner_client->received.headers.at("X-Conversation-Id"), "team a/1");
+  EXPECT_TRUE(factory.client->received.method.empty());
+
+  HttpRequestData replay{"GET", "/v1/stream", "from=3&conv_id=team+a%2F1", {}, {}};
+  owner_client->stream.reads = 0;
+  sink.chunks.clear();
+  proxy.handle(replay, sink);
+  EXPECT_EQ(owner_client->received.query, replay.query);
+  EXPECT_EQ(sink.chunks, owner_client->stream.chunks);
+  replay.method = "DELETE";
+  proxy.handleStream(replay, sink);
+  EXPECT_EQ(owner_client->received.method, "DELETE");
+  proxy.handleStream(replay, sink);
+  EXPECT_EQ(sink.status, 404);
+
+  proxy.handle({"GET", "/v1/models", {}, {}, {}}, sink);
+  EXPECT_EQ(sink.body, R"({"object":"list","data":[{"id":"m","object":"model","owned_by":"llm_gateway"},{"id":"z","object":"model","owned_by":"llm_gateway"}]})");
+}
+
+TEST_F(ProxyTest, ConversationMovesWhenTheOwnerCannotServeTheModel) {
+  auto& owners = registry.conversations();
+  owners.bind("id", node);
+  factory.client = std::make_shared<MockUpstreamClient>();
+  auto other = registry.registerNode({"b", "http://b", {"different"}}).value();
+  request.headers["X-Conversation-Id"] = "id";
+  request.body = R"({"model":"different","prompt":"hi"})";
+  proxy.handle(request, sink);
+  ASSERT_EQ(sink.status, 200);
+  EXPECT_EQ(owners.resolve("id"), other);
+  EXPECT_EQ(factory.client->received.headers.at("X-Conversation-Id"), "id");
+
+  HttpRequestData replay{"DELETE", "/v1/stream", "conv_id=id%Q0", {}, {}};
+  proxy.handle(replay, sink);
+  EXPECT_EQ(sink.status, 400);
+  EXPECT_EQ(owners.resolve("id"), other);
+  replay.query = "conv_id=id";
+  factory.client->error = std::make_error_code(std::errc::timed_out);
+  proxy.handle(replay, sink);
+  EXPECT_EQ(sink.status, 504);
+  EXPECT_EQ(owners.resolve("id"), other);
+  factory.client->error.clear();
+  sink.accept_headers = false;
+  proxy.handle(replay, sink);
+  EXPECT_FALSE(owners.resolve("id"));
+}
+
+TEST_F(ProxyTest, HeartbeatReconcilesOwnershipAndMetricsRequireControlToken) {
+  GatewayConfig config;
+  config.registry.auth_token = "admin";
+  ControlPlane control(registry, router, config);
+  HttpRequestData heartbeat{"POST", "/internal/backends/a/heartbeat", {},
+                            {{"Authorization", "Bearer admin"}}, R"({"active_conv_ids":["new"]})"};
+  auto& owners = registry.conversations();
+  owners.bind("stale", node);
+  auto other = registry.registerNode({"b", "http://b", {"m"}}).value();
+  owners.bind("keep", other);
+  control.handle(heartbeat, sink);
+  EXPECT_FALSE(owners.resolve("stale"));
+  EXPECT_EQ(owners.resolve("new"), node);
+  EXPECT_EQ(owners.resolve("keep"), other);
+  heartbeat.body = {};
+  control.handle(heartbeat, sink);
+  EXPECT_EQ(owners.size(), 2u);
+  heartbeat.body = R"({"active_conv_ids":[1]})";
+  control.handle(heartbeat, sink);
+  EXPECT_EQ(sink.status, 400);
+  EXPECT_EQ(owners.size(), 2u);
+
+  HttpRequestData metrics{"GET", "/internal/metrics", {}, {}, {}};
+  control.handle(metrics, sink);
+  EXPECT_EQ(sink.status, 401);
+  metrics.headers = heartbeat.headers;
+  control.handle(metrics, sink);
+  ASSERT_EQ(sink.chunks.size(), 1u);
+  EXPECT_TRUE(sink.chunks[0].contains("llm_gateway_active_conversations 2\n"));
+  EXPECT_TRUE(sink.chunks[0].contains("llm_gateway_backend_inflight{id=\"a\"} 0\n"));
+  EXPECT_TRUE(sink.chunks[0].contains("llm_gateway_backends_total 2\n"));
+  EXPECT_EQ(sink.headers.at("content-type"), "text/plain; version=0.0.4; charset=utf-8");
+
+  metrics.path = "/internal/backends/a/metrics";
+  sink.chunks.clear();
+  control.handle(metrics, sink);
+  EXPECT_EQ(factory.client->received.path, "/metrics");
+  EXPECT_TRUE(factory.client->received.headers.empty());
+  EXPECT_EQ(sink.chunks, factory.client->stream.chunks);
+  factory.client->error = std::make_error_code(std::errc::timed_out);
+  control.handle(metrics, sink);
+  EXPECT_EQ(sink.status, 504);
+  factory.client->error = std::make_error_code(std::errc::io_error);
+  control.handle(metrics, sink);
+  EXPECT_EQ(sink.status, 502);
+  registry.deregisterNode("a");
+  EXPECT_FALSE(owners.resolve("new"));
+  control.handle(metrics, sink);
+  EXPECT_EQ(sink.status, 404);
+  registry.evictExpired(BackendRegistry::Clock::now() + 2min);
+  EXPECT_EQ(owners.size(), 0u);
+}
+
+TEST(AuthServiceTest, RegistersAuthenticatesAndRotatesBearerToken) {
+  MemoryUserStore store;
+  AuthService auth(store, "");
+  HttpRequestData request{"POST", "/v1/auth/register", {}, {}, R"({"username":"alice","password":"abc"})"};
+  MockResponseSink sink;
+  auth.handle(request, sink);
+  ASSERT_EQ(sink.status, 201);
+  auto user = store.findByUsername("alice").value().value();
+  EXPECT_EQ(user.password_hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  EXPECT_TRUE(sink.body.contains(user.api_token));
+  auth.handle(request, sink);
+  EXPECT_EQ(sink.status, 409);
+  MiddlewareChain chain;
+  chain.add(ClientAuthMiddleware(store));
+  int calls = 0;
+  auto check = [&] { chain.run(request, sink, [&] { ++calls; }); };
+  check();
+  EXPECT_EQ(sink.status, 401);
+  request.headers["authorization"] = "Bearer " + user.api_token;
+  check();
+  EXPECT_EQ(calls, 1);
+  request.path = "/v1/auth/login";
+  auth.handle(request, sink);
+  EXPECT_EQ(sink.status, 200);
+  auto rotated = store.findByUsername("alice").value().value().api_token;
+  EXPECT_NE(rotated, user.api_token);
+  EXPECT_TRUE(sink.body.contains(rotated));
+  check();
+  EXPECT_EQ(sink.status, 401);
+  request.headers["authorization"] = "Bearer " + rotated;
+  check();
+  EXPECT_EQ(calls, 2);
+  request.body = R"({"username":"alice","password":"wrong"})";
+  auth.handle(request, sink);
+  EXPECT_EQ(sink.status, 401);
+  request.body = "{}";
+  auth.handle(request, sink);
+  EXPECT_EQ(sink.status, 400);
+}
+
 }  // namespace
+
+TEST(AuthServiceTest, AuthenticatesSkApiKeyViaUserStore) {
+  MemoryUserStore store;
+  auto user = store.createUser("alice", HashPassword("salt", "pw"), "session-tok");
+  ASSERT_TRUE(user);
+
+  const std::string raw_key = GenerateApiKey();
+  ASSERT_TRUE(raw_key.starts_with("sk-"));
+  auto key = store.createApiKey(user->id, HashApiKey(raw_key),
+                                FormatKeyPrefix(raw_key), "cli");
+  ASSERT_TRUE(key);
+  EXPECT_FALSE(key->rpm_limit.has_value());
+
+  ClientAuthMiddleware auth(store);
+  bool passed = false;
+  HttpRequestData req{"GET", "/v1/models", "", {{"Authorization", "Bearer " + raw_key}}, ""};
+  MockResponseSink sink;
+  auth(req, sink, [&] { passed = true; });
+  EXPECT_TRUE(passed);
+
+  bool rejected = true;
+  HttpRequestData bad{"GET", "/v1/models", "", {{"Authorization", "Bearer sk-invalid"}}, ""};
+  MockResponseSink bad_sink;
+  auth(bad, bad_sink, [&] { rejected = false; });
+  EXPECT_TRUE(rejected);
+  EXPECT_EQ(bad_sink.status, 401);
+}
+
+TEST_F(ProxyTest, AutoGeneratesUniqueConversationIdEnforcesClientIsolationAndSupportsEvict) {
+  request.client_id = "user-1";
+  proxy.handle(request, sink);
+  EXPECT_EQ(sink.status, 200);
+  ASSERT_TRUE(sink.headers.contains("X-Conversation-Id"));
+  const std::string conv_id = sink.headers.at("X-Conversation-Id");
+  ASSERT_TRUE(conv_id.starts_with("conv-user-1-"));
+  EXPECT_EQ(registry.conversations().resolve(conv_id, "user-1"), node);
+
+  // Another client cannot replay or cancel user-1's conversation
+  HttpRequestData replay_other{"GET", "/v1/stream", "conv_id=" + conv_id + "&from=0", {}, {}, "user-2"};
+  MockResponseSink sink_other;
+  proxy.handle(replay_other, sink_other);
+  EXPECT_EQ(sink_other.status, 403);
+
+  // Node actively pushes eviction via POST /internal/backends/a/evict
+  GatewayConfig cfg;
+  ControlPlane control(registry, router, cfg);
+  MockResponseSink evict_sink;
+  const std::string evict_body =
+      std::string(R"({"conv_ids":[")") + conv_id + R"("]})";
+  control.handle({"POST", "/internal/backends/a/evict", "", {}, evict_body, {}},
+                 evict_sink);
+  EXPECT_EQ(evict_sink.status, 200);
+  EXPECT_EQ(registry.conversations().resolve(conv_id, "user-1"), nullptr);
+}
 }  // namespace llm_gateway

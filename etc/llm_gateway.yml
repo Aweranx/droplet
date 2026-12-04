@@ -18,12 +18,28 @@ gateway:
   registry:
     # 节点注册/心跳 API 前缀（如 POST /internal/backends/register）
     api_prefix: "/internal/backends"
-    # 节点心跳超时时间（毫秒）；超时未续约将摘除该节点并清理其 KV-Cache 路由索引
+    # 节点心跳超时时间（毫秒）；超时未续约将摘除该节点并清理其 KV-Cache 与会话路由索引
     heartbeat_ttl_ms: 15000
     # 后台巡检摘除失活节点的周期（毫秒）
     evict_interval_ms: 5000
-    # 可选：控制面注册鉴权 Token（留空表示不校验）
+    # 可选：控制面注册/心跳/metrics 鉴权 Token（留空表示不校验）
     auth_token: ""
+
+  # 客户端鉴权与登录配置（开启后保护 /v1/chat/completions、/v1/completions、/v1/stream、/v1/models）
+  auth:
+    enabled: false
+    token_salt: "droplet-gw"
+
+  # 业务用户存储数据库配置（对接 droplet/db MySQL 8.4；关闭时自动回退内存 MemoryUserStore）
+  database:
+    enabled: false
+    host: "127.0.0.1"
+    port: 3306
+    user: "droplet"
+    password: ""
+    database: "droplet"
+    pool_max_size: 8
+    executor_threads: 4
 
   # 上游流式代理分级超时（毫秒）
   timeouts:

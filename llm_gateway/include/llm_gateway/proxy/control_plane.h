@@ -18,6 +18,7 @@ class ControlPlane {
   BackendRegistry& registry_;
   RoutingStrategy& router_;
   std::string prefix_;
+  StreamTimeouts timeouts_;
   MiddlewareChain middleware_;
 };
 

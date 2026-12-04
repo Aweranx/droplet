@@ -1,5 +1,7 @@
 #include "llm_gateway/proxy/control_plane.h"
 
+#include "llm_gateway/proxy/forward.h"
+#include <optional>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
@@ -13,7 +15,7 @@ std::string stringField(const rapidjson::Value& object, const char* name) {
   return {it->value.GetString(), it->value.GetStringLength()};
 }
 
-std::expected<NodeRegistration, std::error_code> parseRegistration(const std::string& body) {
+std::expected<NodeRegistration, std::error_code> parseRegistration(std::string_view body) {
   const auto invalid = std::unexpected(std::make_error_code(std::errc::invalid_argument));
   rapidjson::Document doc;
   if (body.contains('\0') ||
@@ -61,7 +63,7 @@ std::string describe(const BackendRegistry::Nodes& nodes) {
 
 ControlPlane::ControlPlane(BackendRegistry& registry, RoutingStrategy& router,
                            const GatewayConfig& config)
-    : registry_(registry), router_(router), prefix_(config.registry.api_prefix) {
+    : registry_(registry), router_(router), prefix_(config.registry.api_prefix), timeouts_(config.timeouts) {
   middleware_.add(AuthMiddleware(config.registry.auth_token));
 }
 
@@ -75,6 +77,17 @@ void ControlPlane::handle(const HttpRequestData& request, ResponseSink& sink) co
 }
 
 void ControlPlane::dispatch(const HttpRequestData& request, ResponseSink& sink) const {
+  if (request.path == "/internal/metrics" && request.method == "GET") {
+    const auto nodes = registry_.getHealthyNodes();
+    std::string body = "llm_gateway_backends_total " + std::to_string(nodes.size()) + "\n";
+    for (const auto& node : nodes)
+      body += "llm_gateway_backend_inflight{id=\"" + node->registration.id + "\"} " +
+              std::to_string(node->inflight()) + "\n";
+    body += "llm_gateway_active_conversations " + std::to_string(registry_.conversations().size()) + "\n";
+    if (sink.startStream(200, {{"Content-Type", "text/plain; version=0.0.4; charset=utf-8"}})
+        && sink.writeChunk(body)) sink.finishStream();
+    return;
+  }
   if (request.path == prefix_ && request.method == "GET") {
     sink.sendJson(200, describe(registry_.listNodes()));
     return;
@@ -96,9 +109,63 @@ void ControlPlane::dispatch(const HttpRequestData& request, ResponseSink& sink) 
     const auto suffix = std::string_view(request.path).substr(prefix_.size() + 1);
     if (request.method == "POST" && suffix.ends_with("/heartbeat")) {
       const auto id = suffix.substr(0, suffix.size() - std::string_view("/heartbeat").size());
-      if (registry_.heartbeat(id)) {
+      std::optional<std::vector<std::string>> ids;
+      if (!request.body.empty()) {
+        rapidjson::Document doc;
+        doc.Parse<rapidjson::kParseValidateEncodingFlag>(request.body.data(), request.body.size());
+        if (doc.HasParseError() || request.body.contains('\0') || !doc.IsObject() ||
+            (doc.HasMember("active_conv_ids") && !doc["active_conv_ids"].IsArray())) {
+          sink.sendJson(400, R"({"error":"invalid heartbeat"})");
+          return;
+        }
+        if (doc.HasMember("active_conv_ids")) {
+          ids.emplace();
+          for (const auto& value : doc["active_conv_ids"].GetArray()) {
+            if (!value.IsString()) {
+              sink.sendJson(400, R"({"error":"invalid conversation id"})");
+              return;
+            }
+            ids->emplace_back(value.GetString(), value.GetStringLength());
+          }
+        }
+      }
+      if (auto node = registry_.heartbeat(id)) {
+        if (ids) registry_.conversations().syncNode(node, *ids);
         sink.sendJson(200, R"({"status":"ok"})");
         return;
+      }
+    } else if (request.method == "POST" && suffix.ends_with("/evict")) {
+      const auto id = suffix.substr(0, suffix.size() - std::string_view("/evict").size());
+      rapidjson::Document doc;
+      doc.Parse<rapidjson::kParseValidateEncodingFlag>(request.body.data(), request.body.size());
+      if (doc.HasParseError() || request.body.contains('\0') || !doc.IsObject() ||
+          !doc.HasMember("conv_ids") || !doc["conv_ids"].IsArray()) {
+        sink.sendJson(400, R"({"error":"invalid evict payload"})");
+        return;
+      }
+      std::vector<std::string> ids;
+      for (const auto& value : doc["conv_ids"].GetArray()) {
+        if (!value.IsString()) {
+          sink.sendJson(400, R"({"error":"invalid conversation id"})");
+          return;
+        }
+        ids.emplace_back(value.GetString(), value.GetStringLength());
+      }
+      for (const auto& node : registry_.getHealthyNodes()) {
+        if (node->registration.id == id) {
+          const auto count = registry_.conversations().evictFromNode(node, ids);
+          sink.sendJson(200, std::string(R"({"status":"evicted","count":)") +
+                                 std::to_string(count) + "}");
+          return;
+        }
+      }
+    } else if (request.method == "GET" && suffix.ends_with("/metrics")) {
+      auto id = suffix.substr(0, suffix.size() - 8);
+      for (const auto& node : registry_.getHealthyNodes()) {
+        if (node->registration.id == id) {
+          forwardRequest(node, {"GET", "/metrics", {}, {}, {}}, timeouts_, sink);
+          return;
+        }
       }
     } else if (request.method == "DELETE") {
       if (auto node = registry_.deregisterNode(suffix)) {

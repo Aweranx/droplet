@@ -43,13 +43,16 @@ class DropletUpstreamClient final : public UpstreamClient {
     wire->setHeaders({request.headers.begin(), request.headers.end()});
     // Host 使用后端 authority，包含配置中显式指定的端口。
     wire->setHeader("Host", authority_);
-    wire->setBody(request.body);
+    wire->setBody(std::string(request.body));
     wire->setClose(false);
     const auto& t = upstream.timeouts;
     auto response =
         pool_->sendStream(wire, {t.connect_ms, t.header_ms, t.body_idle_ms});
-    if (!response || !response->header())
-      return std::unexpected(std::make_error_code(std::errc::io_error));
+    if (!response || !response->header()) {
+      const auto error = response && response->getError() == http::HttpResult::Error::TIMEOUT
+                             ? std::errc::timed_out : std::errc::io_error;
+      return std::unexpected(std::make_error_code(error));
+    }
     return std::make_unique<DropletUpstreamStream>(std::move(response));
   }
 
@@ -115,13 +118,20 @@ DropletUpstreamClientFactory::create(const std::string& origin,
       std::ranges::any_of(origin,
                           [](unsigned char c) { return c <= 32 || c == 127; }))
     return invalid;
-  auto uri = droplet::Uri::Create(origin);
-  if (!uri || uri->getHost().empty() ||
-      (!uri->getPath().empty() && uri->getPath() != "/") ||
-      uri->getPort() < 1 || uri->getPort() > 65535)
-    return invalid;
   auto authority = origin.substr(7);
   if (authority.ends_with('/')) authority.pop_back();
+  // 只允许空路径或单个尾斜杠，URI 解析与主机校验交给连接池。
+  if (authority.empty() || authority.find('/') != authority.npos)
+    return invalid;
+  // 连接池允许端口 0，网关仍拒绝它；IPv6 的方括号内冒号不是端口分隔符。
+  const auto colon = authority.rfind(':');
+  const auto bracket = authority.rfind(']');
+  if (colon != authority.npos &&
+      (bracket == authority.npos || colon > bracket)) {
+    const auto port = std::string_view(authority).substr(colon + 1);
+    if (!port.empty() && port.find_first_not_of('0') == port.npos)
+      return invalid;
+  }
   auto pool = http::HttpConnectionPool::Create(
       origin, authority, config.max_size, config.max_alive_ms,
       config.max_requests);

@@ -11,6 +11,8 @@ class GatewayProxy {
  public:
   GatewayProxy(BackendRegistry& registry, RoutingStrategy& router, StreamTimeouts timeouts)
       : registry_(registry), router_(router), timeouts_(timeouts) {}
+  void handleStream(HttpRequestData request, ResponseSink& sink) const;
+  void handleModels(ResponseSink& sink) const;
   void handle(HttpRequestData request, ResponseSink& sink) const;
 
  private:

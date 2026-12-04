@@ -1,4 +1,5 @@
 #include <cxxabi.h>
+#include <droplet/fiber/fiber.h>
 #include <droplet/types.h>
 #include <droplet/utils/system_utils.h>
 #include <elfutils/libdwfl.h>
@@ -22,7 +23,7 @@ std::chrono::steady_clock::duration GetElapsedTime() noexcept {
   return std::chrono::steady_clock::now() - START_TIME;
 }
 
-u64 GetFiberId() noexcept { return 0; }
+u64 GetFiberId() noexcept { return Fiber::GetFiberId(); }
 
 namespace {
 
