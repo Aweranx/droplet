@@ -8,7 +8,7 @@ void MiddlewareChain::add(Middleware middleware) {
   layers_.push_back(std::move(middleware));
 }
 
-void MiddlewareChain::run(const HttpRequestData& request, ResponseSink& sink,
+void MiddlewareChain::run(const Request& request, ResponseWriter& sink,
                           const Next& handler) const {
   // 只有当前层调用 next 才进入下一层；鉴权或限流失败可直接结束请求。
   auto invoke = [&](auto& self, std::size_t index) -> void {
@@ -21,7 +21,7 @@ void MiddlewareChain::run(const HttpRequestData& request, ResponseSink& sink,
 AuthMiddleware::AuthMiddleware(std::string token)
     : credential_(token.empty() ? "" : "Bearer " + token) {}
 
-void AuthMiddleware::operator()(const HttpRequestData& request, ResponseSink& sink,
+void AuthMiddleware::operator()(const Request& request, ResponseWriter& sink,
                                 const Next& next) const {
   const auto it = request.headers.find("Authorization");
   // 空 token 表示未启用鉴权。
@@ -49,7 +49,7 @@ bool RateLimitMiddleware::consume() {
   return true;
 }
 
-void RateLimitMiddleware::operator()(const HttpRequestData&, ResponseSink& sink,
+void RateLimitMiddleware::operator()(const Request&, ResponseWriter& sink,
                                      const Next& next) {
   if (consume()) next();
   else sink.sendJson(429, R"({"error":"rate limit exceeded"})");

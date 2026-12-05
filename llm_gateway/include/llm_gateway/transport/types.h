@@ -22,7 +22,7 @@ struct HeaderLess {
 };
 using HeaderMap = std::map<std::string, std::string, HeaderLess>;
 
-struct HttpRequestData {
+struct Request {
   std::string method, path, query;
   HeaderMap headers;
   // 只读零拷贝视图：调用方需保证底层请求缓冲在本次同步/协程 handle() 期间存活。
@@ -31,20 +31,14 @@ struct HttpRequestData {
 };
 
 // 分别限制连接、响应头等待和正文读取空闲时间，不是整个推理请求的总时限。
-struct StreamTimeouts {
+struct TimeoutOptions {
   std::uint64_t connect_ms{3000}, header_ms{30000}, body_idle_ms{30000};
 };
 
-struct UpstreamPoolConfig {
+struct PoolOptions {
   std::uint32_t max_size{32};
   std::uint64_t max_alive_ms{60000};
   std::uint32_t max_requests{1000};
-};
-
-// 仅在 sendStream 调用期间借用，请求对象与超时配置必须在此期间有效。
-struct UpstreamRequest {
-  const HttpRequestData& request;
-  const StreamTimeouts& timeouts;
 };
 
 }  // namespace llm_gateway

@@ -24,7 +24,7 @@
                                                                                ├── 1. PrefixExtractor::extract() -> RouteKey
                                                                                ├── 2. ConversationRegistry 强亲和优先 / KvPrefixRouter 选路
                                                                                ├── 3. ScopedInflight + stripHopHeaders()
-                                                                               ├── 4. node->client->sendStream(req, timeouts)
+                                                                               ├── 4. node->client->send(req, timeouts)
                                                                                └── 5. 逐块零缓冲透传 -> 2xx 完成后学习 KV-Cache 亲和
         Client ══ GET/DELETE /v1/stream?conv_id=...&from=N ══▶ ConversationRegistry::resolve() ──▶ 原 llama-server 节点
 ```
@@ -39,7 +39,7 @@
 llm_gateway/
 ├── CMakeLists.txt
 ├── include/llm_gateway/
-│   ├── transport/          # 网络底座抽象（ResponseSink / UpstreamStream / UpstreamClient / DropletAdapter）
+│   ├── transport/          # 网络底座抽象（ResponseWriter / UpstreamResponse / UpstreamClient / DropletAdapter）
 │   ├── config/             # GatewayConfig（对接 etc/llm_gateway.yml：监听、注册中心、鉴权、数据库、超时）
 │   ├── backend/            # BackendNode（RAII ScopedInflight）与 BackendRegistry（双检锁建池 + TTL 摘除）
 │   ├── router/             # PrefixExtractor、RoutingStrategy、KvPrefixRouter、ConversationRegistry
@@ -52,7 +52,7 @@ llm_gateway/
 
 ### 跨网络底座迁移边界
 
-所有核心模块只面向 `transport/` 下的四个抽象编程：`HttpRequestData`、`ResponseSink`、`UpstreamStream`、`UpstreamClient` / `UpstreamClientFactory`。未来切换到 Boost.Asio 无栈协程或 muduo Reactor 时，只需新增一个 `transport/` 适配器，业务核心与 `tests/llm_gateway_test/test_gateway_core.cc` 全部零改动复用。
+所有核心模块只面向 `transport/` 下的四个抽象编程：`Request`、`ResponseWriter`、`UpstreamResponse`、`UpstreamClient` / `UpstreamFactory`。未来切换到 Boost.Asio 无栈协程或 muduo Reactor 时，只需新增一个 `transport/` 适配器，业务核心与 `tests/llm_gateway_test/test_gateway_core.cc` 全部零改动复用。
 
 ---
 

@@ -1,14 +1,10 @@
-#pragma once
+#ifndef DROPLET_REDIS_H_
+#define DROPLET_REDIS_H_
 
-/**
- * @file redis.h
- * @brief droplet 原生协程非阻塞 Redis（RESP2）模块统一对外入口头文件。
- *
- * 直接基于 droplet::Socket / SocketStream / IOManager hook 实现，
- * 零外部 C 库依赖，天然支持高并发协程非阻塞读写。
- */
+// Redis 模块统一公开入口（原生 RESP2 协议，基于 SocketStream + IOManager 协程非阻塞 I/O）
+#include <droplet/redis/client.h>
+#include <droplet/redis/connection.h>
+#include <droplet/redis/error.h>
+#include <droplet/redis/value.h>
 
-#include <droplet/redis/redis_client.h>
-#include <droplet/redis/redis_error.h>
-#include <droplet/redis/redis_pool.h>
-#include <droplet/redis/redis_value.h>
+#endif  // DROPLET_REDIS_H_

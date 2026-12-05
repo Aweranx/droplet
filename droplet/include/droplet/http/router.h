@@ -120,6 +120,39 @@ class DROPLET_API HttpContext final {
 /**
  * @brief 支持 HTTP Method、路径参数(:param)、前缀通配符(*)与洋葱中间件的路由器。
  */
+class HttpRouter;
+
+/**
+ * @brief 路由分组：为同一前缀下的路由叠加专属中间件（支持嵌套分组，加法组合）。
+ */
+class DROPLET_API RouteGroup final {
+ public:
+  using Handler = HttpContext::Handler;
+  using Middleware = HttpContext::Handler;
+
+  RouteGroup& use(Middleware middleware);
+  [[nodiscard]] RouteGroup group(std::string sub_prefix) const;
+
+  void handle(HttpMethod method, std::string pattern, Handler handler) const;
+  void any(std::string pattern, Handler handler) const;
+  void get(std::string pattern, Handler handler) const;
+  void post(std::string pattern, Handler handler) const;
+  void put(std::string pattern, Handler handler) const;
+  void del(std::string pattern, Handler handler) const;
+
+ private:
+  friend class HttpRouter;
+  RouteGroup(HttpRouter& router, std::string prefix,
+             std::vector<Middleware> middlewares = {});
+
+  static std::string JoinPath(std::string_view prefix,
+                              std::string_view pattern);
+
+  HttpRouter& router_;
+  std::string prefix_;
+  std::vector<Middleware> middlewares_;
+};
+
 class DROPLET_API HttpRouter final {
  public:
   using ptr = std::shared_ptr<HttpRouter>;
@@ -129,6 +162,7 @@ class DROPLET_API HttpRouter final {
   HttpRouter() = default;
 
   void use(Middleware middleware);
+  [[nodiscard]] RouteGroup group(std::string prefix);
 
   void handle(HttpMethod method, std::string pattern, Handler handler);
   void any(std::string pattern, Handler handler);
@@ -141,17 +175,23 @@ class DROPLET_API HttpRouter final {
 
   [[nodiscard]] bool hasRoutes() const;
 
-  /** @brief 执行全局中间件链与命中的路由处理器（未命中则执行 404 处理器）。 */
+  /** @brief 执行全局中间件链、命中路由的分组中间件链与处理器（未命中则执行 404 处理器）。 */
   void dispatch(HttpContext& ctx) const;
 
  private:
+  friend class RouteGroup;
+
   struct Route {
     HttpMethod method{HttpMethod::INVALID_METHOD};  // INVALID_METHOD 表示匹配任意 Method
     std::string pattern;
     std::vector<std::string> segments;
     bool has_wildcard{false};
+    std::vector<Middleware> middlewares;
     Handler handler;
   };
+
+  void addRoute(HttpMethod method, std::string pattern, Handler handler,
+                std::vector<Middleware> route_middlewares);
 
   static std::vector<std::string> SplitPath(std::string_view path);
   static bool MatchRoute(const Route& route,

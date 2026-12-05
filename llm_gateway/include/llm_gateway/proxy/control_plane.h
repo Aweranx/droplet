@@ -11,14 +11,14 @@ namespace llm_gateway {
 class ControlPlane {
  public:
   ControlPlane(BackendRegistry& registry, RoutingStrategy& router, const GatewayConfig& config);
-  void handle(const HttpRequestData& request, ResponseSink& sink) const;
+  void handle(const Request& request, ResponseWriter& sink) const;
 
  private:
-  void dispatch(const HttpRequestData& request, ResponseSink& sink) const;
+  void dispatch(const Request& request, ResponseWriter& sink) const;
   BackendRegistry& registry_;
   RoutingStrategy& router_;
   std::string prefix_;
-  StreamTimeouts timeouts_;
+  TimeoutOptions timeouts_;
   MiddlewareChain middleware_;
 };
 

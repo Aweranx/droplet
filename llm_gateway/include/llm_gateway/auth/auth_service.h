@@ -13,7 +13,7 @@ class AuthService {
  public:
   AuthService(UserStore& store, std::string salt)
       : store_(store), salt_(std::move(salt)) {}
-  void handle(const HttpRequestData& request, ResponseSink& sink) const;
+  void handle(const Request& request, ResponseWriter& sink) const;
 
  private:
   UserStore& store_;
@@ -24,8 +24,8 @@ class ClientAuthMiddleware {
  public:
   explicit ClientAuthMiddleware(UserStore& store) : store_(store) {}
   std::expected<std::string, int> authenticate(
-      const HttpRequestData& request) const;
-  void operator()(const HttpRequestData&, ResponseSink&, const Next&) const;
+      const Request& request) const;
+  void operator()(const Request&, ResponseWriter&, const Next&) const;
 
  private:
   UserStore& store_;

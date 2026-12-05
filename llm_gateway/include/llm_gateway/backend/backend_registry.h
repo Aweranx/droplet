@@ -12,7 +12,7 @@ class BackendRegistry {
  public:
   using Clock = std::chrono::steady_clock;
   using Nodes = std::vector<BackendNode::ptr>;
-  BackendRegistry(UpstreamClientFactory& factory, UpstreamPoolConfig pool,
+  BackendRegistry(UpstreamFactory& factory, PoolOptions pool,
                   std::chrono::milliseconds ttl)
       : factory_(factory), pool_(pool), ttl_(ttl) {}
 
@@ -34,8 +34,8 @@ class BackendRegistry {
     BackendNode::ptr node;
     Clock::time_point last_seen;
   };
-  UpstreamClientFactory& factory_;
-  UpstreamPoolConfig pool_;
+  UpstreamFactory& factory_;
+  PoolOptions pool_;
   std::chrono::milliseconds ttl_;
   mutable std::shared_mutex mutex_;
   std::map<std::string, Entry, std::less<>> nodes_;

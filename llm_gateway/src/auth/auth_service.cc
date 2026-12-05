@@ -104,8 +104,8 @@ std::string FormatKeyPrefix(std::string_view raw_key) {
   return std::string(raw_key.substr(0, keep)) + "...";
 }
 
-void AuthService::handle(const HttpRequestData& request,
-                         ResponseSink& sink) const {
+void AuthService::handle(const Request& request,
+                         ResponseWriter& sink) const {
   if (request.method != "POST") {
     sink.sendJson(405, R"({"error":"POST required"})");
     return;
@@ -167,7 +167,7 @@ void AuthService::handle(const HttpRequestData& request,
 }
 
 std::expected<std::string, int> ClientAuthMiddleware::authenticate(
-    const HttpRequestData& request) const {
+    const Request& request) const {
   auto header = request.headers.find("Authorization");
   if (header != request.headers.end() &&
       header->second.starts_with("Bearer ")) {
@@ -187,8 +187,8 @@ std::expected<std::string, int> ClientAuthMiddleware::authenticate(
   return std::unexpected(401);
 }
 
-void ClientAuthMiddleware::operator()(const HttpRequestData& request,
-                                      ResponseSink& sink,
+void ClientAuthMiddleware::operator()(const Request& request,
+                                      ResponseWriter& sink,
                                       const Next& next) const {
   auto client = authenticate(request);
   if (client) {

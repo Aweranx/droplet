@@ -141,3 +141,69 @@ TEST(HttpServerTest, DispatchesKeepAliveAndPipelinedRequests) {
 }
 
 } // namespace
+
+TEST(HttpRouterGroupTest, RouteGroupNestedMiddlewaresAndIsolation) {
+  droplet::http::HttpRouter router;
+  std::vector<std::string> trace;
+
+  router.use([&](droplet::http::HttpContext& ctx) {
+    trace.push_back("global:in");
+    ctx.next();
+    trace.push_back("global:out");
+  });
+
+  router.get("/healthz", [&](droplet::http::HttpContext& ctx) {
+    trace.push_back("healthz");
+    ctx.text(droplet::http::HttpStatus::OK, "ok");
+  });
+
+  auto api = router.group("/api");
+  api.use([&](droplet::http::HttpContext& ctx) {
+    trace.push_back("api:in");
+    ctx.next();
+    trace.push_back("api:out");
+  });
+
+  auto admin = api.group("/admin");
+  admin.use([&](droplet::http::HttpContext& ctx) {
+    if (ctx.request()->getHeader("X-Admin") != "1") {
+      trace.push_back("admin:deny");
+      ctx.text(droplet::http::HttpStatus::FORBIDDEN, "forbidden");
+      return;
+    }
+    trace.push_back("admin:in");
+    ctx.next();
+    trace.push_back("admin:out");
+  });
+  admin.get("/stats", [&](droplet::http::HttpContext& ctx) {
+    trace.push_back("stats");
+    ctx.text(droplet::http::HttpStatus::OK, "stats");
+  });
+
+  auto run = [&](const std::string& path, bool is_admin = false) {
+    trace.clear();
+    auto req = std::make_shared<droplet::http::HttpRequest>();
+    req->setMethod(droplet::http::HttpMethod::GET);
+    req->setPath(path);
+    if (is_admin) req->setHeader("X-Admin", "1");
+    auto rsp = std::make_shared<droplet::http::HttpResponse>();
+    droplet::http::HttpContext ctx(req, rsp, nullptr);
+    router.dispatch(ctx);
+    return rsp->getStatus();
+  };
+
+  // 1. 公开路由只走全局中间件，不受分组中间件影响
+  EXPECT_EQ(run("/healthz"), droplet::http::HttpStatus::OK);
+  EXPECT_EQ(trace, (std::vector<std::string>{"global:in", "healthz", "global:out"}));
+
+  // 2. 嵌套分组鉴权失败时短路，不进入 handler
+  EXPECT_EQ(run("/api/admin/stats", false), droplet::http::HttpStatus::FORBIDDEN);
+  EXPECT_EQ(trace, (std::vector<std::string>{"global:in", "api:in", "admin:deny",
+                                             "api:out", "global:out"}));
+
+  // 3. 嵌套分组完整洋葱顺序：global -> api -> admin -> handler -> admin -> api -> global
+  EXPECT_EQ(run("/api/admin/stats", true), droplet::http::HttpStatus::OK);
+  EXPECT_EQ(trace, (std::vector<std::string>{"global:in", "api:in", "admin:in",
+                                             "stats", "admin:out", "api:out",
+                                             "global:out"}));
+}

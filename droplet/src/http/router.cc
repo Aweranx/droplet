@@ -152,6 +152,64 @@ bool HttpRouter::MatchRoute(
   return true;
 }
 
+RouteGroup::RouteGroup(HttpRouter& router, std::string prefix,
+                       std::vector<Middleware> middlewares)
+    : router_(router),
+      prefix_(JoinPath("", prefix)),
+      middlewares_(std::move(middlewares)) {}
+
+std::string RouteGroup::JoinPath(std::string_view prefix,
+                                 std::string_view pattern) {
+  auto trim_slash = [](std::string_view sv) {
+    while (!sv.empty() && sv.front() == '/') sv.remove_prefix(1);
+    while (!sv.empty() && sv.back() == '/') sv.remove_suffix(1);
+    return sv;
+  };
+  const auto p = trim_slash(prefix);
+  const auto s = trim_slash(pattern);
+  if (p.empty() && s.empty()) return "/";
+  if (p.empty()) return "/" + std::string(s);
+  if (s.empty()) return "/" + std::string(p);
+  return "/" + std::string(p) + "/" + std::string(s);
+}
+
+RouteGroup& RouteGroup::use(Middleware middleware) {
+  if (middleware) {
+    middlewares_.push_back(std::move(middleware));
+  }
+  return *this;
+}
+
+RouteGroup RouteGroup::group(std::string sub_prefix) const {
+  return RouteGroup(router_, JoinPath(prefix_, sub_prefix), middlewares_);
+}
+
+void RouteGroup::handle(HttpMethod method, std::string pattern,
+                        Handler handler) const {
+  router_.addRoute(method, JoinPath(prefix_, pattern), std::move(handler),
+                   middlewares_);
+}
+
+void RouteGroup::any(std::string pattern, Handler handler) const {
+  handle(HttpMethod::INVALID_METHOD, std::move(pattern), std::move(handler));
+}
+
+void RouteGroup::get(std::string pattern, Handler handler) const {
+  handle(HttpMethod::GET, std::move(pattern), std::move(handler));
+}
+
+void RouteGroup::post(std::string pattern, Handler handler) const {
+  handle(HttpMethod::POST, std::move(pattern), std::move(handler));
+}
+
+void RouteGroup::put(std::string pattern, Handler handler) const {
+  handle(HttpMethod::PUT, std::move(pattern), std::move(handler));
+}
+
+void RouteGroup::del(std::string pattern, Handler handler) const {
+  handle(HttpMethod::DELETE, std::move(pattern), std::move(handler));
+}
+
 void HttpRouter::use(Middleware middleware) {
   if (!middleware) {
     return;
@@ -160,8 +218,13 @@ void HttpRouter::use(Middleware middleware) {
   middlewares_.push_back(std::move(middleware));
 }
 
-void HttpRouter::handle(HttpMethod method, std::string pattern,
-                        Handler handler) {
+RouteGroup HttpRouter::group(std::string prefix) {
+  return RouteGroup(*this, std::move(prefix));
+}
+
+void HttpRouter::addRoute(HttpMethod method, std::string pattern,
+                          Handler handler,
+                          std::vector<Middleware> route_middlewares) {
   if (!handler) {
     return;
   }
@@ -170,10 +233,16 @@ void HttpRouter::handle(HttpMethod method, std::string pattern,
   route.segments = SplitPath(pattern);
   route.has_wildcard = !route.segments.empty() && route.segments.back() == "*";
   route.pattern = std::move(pattern);
+  route.middlewares = std::move(route_middlewares);
   route.handler = std::move(handler);
 
   std::unique_lock lock(mutex_);
   routes_.push_back(std::move(route));
+}
+
+void HttpRouter::handle(HttpMethod method, std::string pattern,
+                        Handler handler) {
+  addRoute(method, std::move(pattern), std::move(handler), {});
 }
 
 void HttpRouter::any(std::string pattern, Handler handler) {
@@ -223,6 +292,8 @@ void HttpRouter::dispatch(HttpContext& ctx) const {
         continue;
       }
       if (MatchRoute(route, path_segments, params)) {
+        chain.insert(chain.end(), route.middlewares.begin(),
+                     route.middlewares.end());
         matched_handler = route.handler;
         break;
       }

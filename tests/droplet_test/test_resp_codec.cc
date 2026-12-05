@@ -74,8 +74,8 @@ TEST(RespCodecTest, RejectsMalformedFrames) {
   EXPECT_EQ(DecodeValue("$3\r\nabcXX").status, DecodeStatus::ERROR);
 }
 
-// 轻量回环 Mock RESP2 服务端，用于离线验证 RedisClient/RedisPool + IOManager 16 协程并发借还
-TEST(RespCodecTest, LoopbackPoolAndConcurrentFibers) {
+// 轻量回环 Mock RESP2 服务端，离线验证 Client（内置连接池）+ IOManager 16 协程并发
+TEST(RespCodecTest, LoopbackClientAndConcurrentFibers) {
   const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_GE(lfd, 0);
   int opt = 1;
@@ -151,13 +151,14 @@ TEST(RespCodecTest, LoopbackPoolAndConcurrentFibers) {
     }
   });
 
-  RedisConfig cfg;
-  cfg.host = "127.0.0.1";
-  cfg.port = port;
-  cfg.password = "secret";
-  cfg.db = 1;
-
-  RedisPool pool(cfg, {.max_size = 4, .acquire_timeout_ms = 3000});
+  Client client({
+      .host = "127.0.0.1",
+      .port = port,
+      .password = "secret",
+      .db = 1,
+      .max_pool_size = 4,
+      .acquire_timeout_ms = 3000,
+  });
   IOManager iom(2, false, "redis-mock-io");
 
   constexpr int kFibers = 16;
@@ -170,11 +171,11 @@ TEST(RespCodecTest, LoopbackPoolAndConcurrentFibers) {
     iom.addTask([&, i] {
       const std::string k = "k:" + std::to_string(i);
       const std::string v = "v-" + std::to_string(i);
-      if (pool.set(k, v, 30)) {
-        if (auto r = pool.get(k); r && *r && **r == v) {
+      if (client.set(k, v, 30)) {
+        if (auto r = client.get(k); r && *r && **r == v) {
           ok.fetch_add(1, std::memory_order_relaxed);
         }
-        (void)pool.del(k);
+        (void)client.del(k);
       }
       if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         done.set_value();
@@ -184,9 +185,9 @@ TEST(RespCodecTest, LoopbackPoolAndConcurrentFibers) {
 
   ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   EXPECT_EQ(ok.load(), kFibers);
-  EXPECT_LE(pool.stats().total, 4u);
+  EXPECT_LE(client.stats().total, 4u);
 
-  pool.close();
+  client.close();
   iom.stop();
 
   stop.store(true, std::memory_order_release);

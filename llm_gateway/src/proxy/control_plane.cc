@@ -67,7 +67,7 @@ ControlPlane::ControlPlane(BackendRegistry& registry, RoutingStrategy& router,
   middleware_.add(AuthMiddleware(config.registry.auth_token));
 }
 
-void ControlPlane::handle(const HttpRequestData& request, ResponseSink& sink) const {
+void ControlPlane::handle(const Request& request, ResponseWriter& sink) const {
   // 存活探针不经过管理接口鉴权，也不代表存在可用的推理后端。
   if (request.path == "/healthz" && request.method == "GET") {
     sink.sendJson(200, R"({"status":"ok"})");
@@ -76,7 +76,7 @@ void ControlPlane::handle(const HttpRequestData& request, ResponseSink& sink) co
   middleware_.run(request, sink, [&] { dispatch(request, sink); });
 }
 
-void ControlPlane::dispatch(const HttpRequestData& request, ResponseSink& sink) const {
+void ControlPlane::dispatch(const Request& request, ResponseWriter& sink) const {
   if (request.path == "/internal/metrics" && request.method == "GET") {
     const auto nodes = registry_.getHealthyNodes();
     std::string body = "llm_gateway_backends_total " + std::to_string(nodes.size()) + "\n";

@@ -37,8 +37,8 @@ struct GatewayConfig {
   } registry;
   AuthConfig auth;
   DatabaseConfig database;
-  StreamTimeouts timeouts;
-  UpstreamPoolConfig upstream_pool;
+  TimeoutOptions timeouts;
+  PoolOptions upstream_pool;
 };
 
 std::expected<GatewayConfig, std::error_code> LoadGatewayConfig(

@@ -54,7 +54,7 @@
 ### 服务端层与扩展接口（`HttpSession` / `HttpContext` / `HttpRouter` / `HttpServer`）
 
 - **`HttpSession`**（继承 `SocketStream`）：除整包 `recvRequest()` / `sendResponse()` 外，提供 `sendResponseHeader()`、`writeChunk()`（`std::to_chars` 十六进制封装）与 `finishChunked()`。
-- **`HttpContext` & `HttpRouter`**（`router.h/cc`）：提供面向组合的通用扩展接口——请求读写、路径参数 `param()`、类型安全请求级键值袋 `set()`/`get<T>()`、洋葱中间件 `use()`/`next()`/`abort()`，以及流式写出 `startStream`/`writeChunk`/`writeSseData`/`finishStream`。上层业务模块（如鉴权、限流、上游选路、指标打点等）均通过这些接口外部组合接入。
+- **`HttpContext` & `HttpRouter` & `RouteGroup`**（`router.h/cc`）：提供面向组合的通用扩展接口——请求读写、路径参数 `param()`、类型安全请求级键值袋 `set()`/`get<T>()`、全局洋葱中间件 `use()`/`next()`/`abort()`、**支持嵌套的路由分组 `group(prefix)`**（加法组合专属中间件，执行顺序严格为 `全局 middlewares → 外层分组 → 内层子分组 → Handler`，避免危险的 `unuse()` 黑名单豁免），以及流式写出 `startStream`/`writeChunk`/`writeSseData`/`finishStream`。上层业务模块（如鉴权、限流、上游选路、指标打点等）均通过这些接口外部组合接入。
 - **`HttpServer`**（继承 `TcpServer`）：默认持有 `HttpRouter::ptr`（可通过 `setRouter()` 替换），统一经由 `HttpContext` 与 `HttpRouter::dispatch()` 处理所有请求。
 
 ### 流式客户端与连接池（`http_connection.h/cc`）

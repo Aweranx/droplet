@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     client_auth.emplace(*users);
   }
 
-  gw::DropletUpstreamClientFactory factory;
+  gw::DropletUpstreamFactory factory;
   gw::BackendRegistry registry(factory, cfg->upstream_pool,
                                cfg->registry.heartbeat_ttl);
   gw::KvPrefixRouter strategy;
@@ -75,50 +75,67 @@ int main(int argc, char** argv) {
       std::make_shared<http::HttpServer>(cfg->keep_alive, &io, &io, &accept);
   server->setName(cfg->name);
   auto routes = server->getRouter();
-  // 在路由入口适配 droplet 的请求和响应，核心业务只依赖网关传输接口。
-  auto inference = [&](http::HttpContext& ctx) {
-    gw::DropletResponseSink sink(ctx);
-    auto request = gw::fromDroplet(*ctx.request());
+  // 1. 全局 HTTP 接入层洋葱中间件（外层异常兜底，内层访问日志与完整耗时统计）
+  routes->use(gw::MakeRecoveryMiddleware());
+  routes->use(gw::MakeAccessLogMiddleware());
+
+  // 2. 在路由入口适配 droplet 的请求和响应，核心业务只依赖网关传输接口。
+  auto adapt = [](auto&& handler) {
+    return [fn = std::forward<decltype(handler)>(handler)](
+               http::HttpContext& ctx) {
+      gw::DropletResponseWriter writer(ctx);
+      fn(gw::AdaptRequest(*ctx.request()), writer);
+    };
+  };
+
+  auto inference = adapt([&](gw::Request request, gw::ResponseWriter& writer) {
     if (client_auth) {
       auto client = client_auth->authenticate(request);
       if (!client) {
-        sink.sendJson(client.error(),
-                      client.error() == 500
-                          ? R"({"error":"user store unavailable"})"
-                          : R"({"error":"unauthorized"})");
+        writer.sendJson(client.error(),
+                        client.error() == 500
+                            ? R"({"error":"user store unavailable"})"
+                            : R"({"error":"unauthorized"})");
         return;
       }
       request.client_id = std::move(*client);
       request.headers.erase("Authorization");
     }
-    proxy.handle(std::move(request), sink);
-  };
-  auto management = [&](http::HttpContext& ctx) {
-    gw::DropletResponseSink sink(ctx);
-    control.handle(gw::fromDroplet(*ctx.request()), sink);
-  };
-  routes->post("/v1/completions", inference);
-  routes->post("/v1/chat/completions", inference);
-  routes->get("/v1/models", inference);
-  routes->get("/v1/stream", inference);
-  routes->del("/v1/stream", inference);
+    proxy.handle(std::move(request), writer);
+  });
+  auto management = adapt([&](gw::Request request, gw::ResponseWriter& writer) {
+    control.handle(std::move(request), writer);
+  });
+
+  // 推理与流式数据面路由分组
+  auto v1 = routes->group("/v1");
+  v1.post("/completions", inference);
+  v1.post("/chat/completions", inference);
+  v1.get("/models", inference);
+  v1.get("/stream", inference);
+  v1.del("/stream", inference);
+
+  // 账号注册与登录路由分组
   if (auth) {
-    auto credentials = [&](http::HttpContext& ctx) {
-      gw::DropletResponseSink sink(ctx);
-      auth->handle(gw::fromDroplet(*ctx.request()), sink);
-    };
-    routes->post("/v1/auth/register", credentials);
-    routes->post("/v1/auth/login", credentials);
+    auto credentials =
+        adapt([&](gw::Request request, gw::ResponseWriter& writer) {
+          auth->handle(std::move(request), writer);
+        });
+    auto auth_group = v1.group("/auth");
+    auth_group.post("/register", credentials);
+    auth_group.post("/login", credentials);
   }
-  const auto& prefix = cfg->registry.api_prefix;
+
+  // 健康检查与后端管控面路由分组
   routes->get("/healthz", management);
   routes->get("/internal/metrics", management);
-  routes->get(prefix + "/:id/metrics", management);
-  routes->get(prefix, management);
-  routes->post(prefix + "/register", management);
-  routes->post(prefix + "/:id/heartbeat", management);
-  routes->post(prefix + "/:id/evict", management);
-  routes->del(prefix + "/:id", management);
+  auto backends = routes->group(cfg->registry.api_prefix);
+  backends.get("", management);
+  backends.get("/:id/metrics", management);
+  backends.post("/register", management);
+  backends.post("/:id/heartbeat", management);
+  backends.post("/:id/evict", management);
+  backends.del("/:id", management);
 
   auto started = server->bind(addr).and_then([&] { return server->start(); });
   if (!started) {

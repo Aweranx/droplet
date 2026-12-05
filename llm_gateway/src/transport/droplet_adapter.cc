@@ -1,12 +1,17 @@
 #include "llm_gateway/transport/droplet_adapter.h"
 
+#include <droplet/logger/log.h>
+
+#include <chrono>
+#include <exception>
+
 namespace llm_gateway {
 namespace http = droplet::http;
 namespace {
 
-class DropletUpstreamStream final : public UpstreamStream {
+class DropletUpstreamResponse final : public UpstreamResponse {
  public:
-  explicit DropletUpstreamStream(http::HttpStreamResponse::ptr response)
+  explicit DropletUpstreamResponse(http::HttpStreamResponse::ptr response)
       : response_(std::move(response)) {}
   int status() const override { return static_cast<int>(response_->status()); }
   HeaderMap headers() const override {
@@ -34,8 +39,7 @@ class DropletUpstreamClient final : public UpstreamClient {
                         std::string authority)
       : pool_(std::move(pool)), authority_(std::move(authority)) {}
 
-  Result sendStream(const UpstreamRequest& upstream) override {
-    const auto& request = upstream.request;
+  Result send(const Request& request, const TimeoutOptions& timeouts) override {
     auto wire = std::make_shared<http::HttpRequest>();
     wire->setMethod(http::StringToHttpMethod(request.method));
     wire->setPath(request.path);
@@ -45,15 +49,16 @@ class DropletUpstreamClient final : public UpstreamClient {
     wire->setHeader("Host", authority_);
     wire->setBody(std::string(request.body));
     wire->setClose(false);
-    const auto& t = upstream.timeouts;
-    auto response =
-        pool_->sendStream(wire, {t.connect_ms, t.header_ms, t.body_idle_ms});
+    auto response = pool_->sendStream(
+        wire, {timeouts.connect_ms, timeouts.header_ms, timeouts.body_idle_ms});
     if (!response || !response->header()) {
-      const auto error = response && response->getError() == http::HttpResult::Error::TIMEOUT
-                             ? std::errc::timed_out : std::errc::io_error;
+      const auto error =
+          response && response->getError() == http::HttpResult::Error::TIMEOUT
+              ? std::errc::timed_out
+              : std::errc::io_error;
       return std::unexpected(std::make_error_code(error));
     }
-    return std::make_unique<DropletUpstreamStream>(std::move(response));
+    return std::make_unique<DropletUpstreamResponse>(std::move(response));
   }
 
  private:
@@ -63,7 +68,7 @@ class DropletUpstreamClient final : public UpstreamClient {
 
 }  // namespace
 
-HttpRequestData fromDroplet(const http::HttpRequest& request) {
+Request AdaptRequest(const http::HttpRequest& request) {
   const auto& headers = request.getHeaders();
   return {http::HttpMethodToString(request.getMethod()),
           request.getPath(),
@@ -72,7 +77,7 @@ HttpRequestData fromDroplet(const http::HttpRequest& request) {
           request.getBody()};
 }
 
-DropletResponseSink::~DropletResponseSink() {
+DropletResponseWriter::~DropletResponseWriter() {
   // 流未完整结束时禁止复用下游连接，避免后续响应被当作当前响应的正文。
   if (unfinished_) {
     ctx_.request()->setClose(true);
@@ -80,15 +85,15 @@ DropletResponseSink::~DropletResponseSink() {
   }
 }
 
-void DropletResponseSink::sendJson(int status, std::string body) {
+void DropletResponseWriter::sendJson(int status, std::string body) {
   ctx_.json(static_cast<http::HttpStatus>(status), std::move(body));
 }
 
-void DropletResponseSink::sendText(int status, std::string body) {
+void DropletResponseWriter::sendText(int status, std::string body) {
   ctx_.text(static_cast<http::HttpStatus>(status), std::move(body));
 }
 
-bool DropletResponseSink::startStream(int status, const HeaderMap& headers) {
+bool DropletResponseWriter::startStream(int status, const HeaderMap& headers) {
   http::HttpMap wire(headers.begin(), headers.end());
   auto type = wire.extract("Content-Type");
   // 开始发送前就标记，连响应头发送失败也由析构路径处理连接关闭。
@@ -98,18 +103,18 @@ bool DropletResponseSink::startStream(int status, const HeaderMap& headers) {
                           wire);
 }
 
-bool DropletResponseSink::writeChunk(std::string_view bytes) {
+bool DropletResponseWriter::writeChunk(std::string_view bytes) {
   return ctx_.writeChunk(bytes);
 }
 
-bool DropletResponseSink::finishStream() {
+bool DropletResponseWriter::finishStream() {
   unfinished_ = !ctx_.finishStream();
   return !unfinished_;
 }
 
 std::expected<UpstreamClient::ptr, std::error_code>
-DropletUpstreamClientFactory::create(const std::string& origin,
-                                     const UpstreamPoolConfig& config) {
+DropletUpstreamFactory::create(const std::string& origin,
+                               const PoolOptions& options) {
   const auto invalid =
       std::unexpected(std::make_error_code(std::errc::invalid_argument));
   // 后端只接受 HTTP origin，不接受用户信息、查询串或业务路径。
@@ -133,11 +138,68 @@ DropletUpstreamClientFactory::create(const std::string& origin,
       return invalid;
   }
   auto pool = http::HttpConnectionPool::Create(
-      origin, authority, config.max_size, config.max_alive_ms,
-      config.max_requests);
+      origin, authority, options.max_size, options.max_alive_ms,
+      options.max_requests);
   if (!pool) return invalid;
   return std::make_shared<DropletUpstreamClient>(std::move(pool),
                                                  std::move(authority));
+}
+
+namespace {
+droplet::LoggerPtr GatewayAccessLogger() {
+  static auto logger = droplet::GetLogger("llm_gateway");
+  return logger;
+}
+}  // namespace
+
+http::HttpRouter::Middleware MakeRecoveryMiddleware() {
+  return [](http::HttpContext& ctx) {
+    try {
+      ctx.next();
+    } catch (const std::exception& e) {
+      DROPLET_LOG_ERROR(GatewayAccessLogger())
+          << "unhandled exception on "
+          << http::HttpMethodToString(ctx.request()->getMethod()) << " "
+          << ctx.request()->getPath() << ": " << e.what();
+      if (!ctx.isStreamStarted()) {
+        ctx.json(http::HttpStatus::INTERNAL_SERVER_ERROR,
+                 R"({"error":"internal server error"})");
+      } else {
+        ctx.request()->setClose(true);
+        ctx.response()->setClose(true);
+      }
+    } catch (...) {
+      DROPLET_LOG_ERROR(GatewayAccessLogger())
+          << "unknown exception on "
+          << http::HttpMethodToString(ctx.request()->getMethod()) << " "
+          << ctx.request()->getPath();
+      if (!ctx.isStreamStarted()) {
+        ctx.json(http::HttpStatus::INTERNAL_SERVER_ERROR,
+                 R"({"error":"internal server error"})");
+      } else {
+        ctx.request()->setClose(true);
+        ctx.response()->setClose(true);
+      }
+    }
+  };
+}
+
+http::HttpRouter::Middleware MakeAccessLogMiddleware() {
+  return [](http::HttpContext& ctx) {
+    const auto start = std::chrono::steady_clock::now();
+    ctx.next();
+    const auto cost_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    DROPLET_LOG_INFO(GatewayAccessLogger())
+        << "access method="
+        << http::HttpMethodToString(ctx.request()->getMethod())
+        << " path=" << ctx.request()->getPath()
+        << " status=" << static_cast<int>(ctx.response()->getStatus())
+        << " stream=" << (ctx.isStreamStarted() ? "true" : "false")
+        << " cost_ms=" << cost_ms;
+  };
 }
 
 }  // namespace llm_gateway

@@ -5,18 +5,18 @@
 #include <mutex>
 #include <vector>
 
-#include "llm_gateway/transport/response_sink.h"
+#include "llm_gateway/transport/response_writer.h"
 
 namespace llm_gateway {
 
 // next 只能在本次调用中同步执行，不能保存起来供异步回调使用。
 using Next = std::function<void()>;
-using Middleware = std::function<void(const HttpRequestData&, ResponseSink&, const Next&)>;
+using Middleware = std::function<void(const Request&, ResponseWriter&, const Next&)>;
 
 class MiddlewareChain {
  public:
   void add(Middleware middleware);
-  void run(const HttpRequestData& request, ResponseSink& sink, const Next& handler) const;
+  void run(const Request& request, ResponseWriter& sink, const Next& handler) const;
 
  private:
   std::vector<Middleware> layers_;
@@ -25,7 +25,7 @@ class MiddlewareChain {
 class AuthMiddleware {
  public:
   explicit AuthMiddleware(std::string token);
-  void operator()(const HttpRequestData&, ResponseSink&, const Next&) const;
+  void operator()(const Request&, ResponseWriter&, const Next&) const;
 
  private:
   std::string credential_;
@@ -37,7 +37,7 @@ class RateLimitMiddleware {
   using Clock = std::chrono::steady_clock;
   RateLimitMiddleware(std::size_t burst, double tokens_per_second,
                       std::function<Clock::time_point()> now = Clock::now);
-  void operator()(const HttpRequestData&, ResponseSink&, const Next&);
+  void operator()(const Request&, ResponseWriter&, const Next&);
 
  private:
   bool consume();

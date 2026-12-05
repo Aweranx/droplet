@@ -1,7 +1,7 @@
-#pragma once
+#ifndef DROPLET_SRC_REDIS_RESP_CODEC_H_
+#define DROPLET_SRC_REDIS_RESP_CODEC_H_
 
-#include <droplet/redis/redis_error.h>
-#include <droplet/redis/redis_value.h>
+#include <droplet/redis/value.h>
 
 #include <cstddef>
 #include <span>
@@ -18,15 +18,17 @@ enum class DecodeStatus {
 
 struct DecodeResult {
   DecodeStatus status{DecodeStatus::INCOMPLETE};
+  Value value;
   std::size_t consumed{0};
-  RedisValue value{};
   std::string error_message;
 };
 
-/** @brief 将命令参数数组编码为 RESP2 Array 帧。 */
-[[nodiscard]] std::string EncodeCommand(std::span<const std::string_view> args);
+// 将命令参数编码为 RESP2 Array of Bulk Strings: *<argc>\r\n$<len>\r\n<arg>\r\n...
+std::string EncodeCommand(std::span<const std::string_view> args);
 
-/** @brief 增量解码单条 RESP2 响应；半包时返回 INCOMPLETE 且 consumed == 0。 */
-[[nodiscard]] DecodeResult DecodeValue(std::string_view data);
+// 增量解码单条 RESP2 响应；数据不足时返回 INCOMPLETE
+DecodeResult DecodeValue(std::string_view input);
 
 }  // namespace droplet::redis::detail
+
+#endif  // DROPLET_SRC_REDIS_RESP_CODEC_H_

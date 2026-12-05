@@ -9,7 +9,7 @@ namespace llm_gateway {
 namespace {
 using namespace std::chrono_literals;
 
-struct MockResponseSink final : ResponseSink {
+struct MockResponseWriter final : ResponseWriter {
   int status{};
   HeaderMap headers;
   std::string body;
@@ -44,7 +44,7 @@ struct StreamState {
   std::function<void()> before_read;
 };
 
-class MockStream final : public UpstreamStream {
+class MockStream final : public UpstreamResponse {
  public:
   explicit MockStream(StreamState& state) : state_(state) {}
   int status() const override { return state_.status; }
@@ -71,21 +71,22 @@ class MockStream final : public UpstreamStream {
 struct MockUpstreamClient final : UpstreamClient {
   StreamState stream;
   std::error_code error;
-  HttpRequestData received;
-  StreamTimeouts timeouts;
-  Result sendStream(const UpstreamRequest& request) override {
-    received = request.request;
-    timeouts = request.timeouts;
+  Request received;
+  TimeoutOptions timeouts;
+  Result send(const Request& request,
+              const TimeoutOptions& req_timeouts) override {
+    received = request;
+    timeouts = req_timeouts;
     if (error) return std::unexpected(error);
     return std::make_unique<MockStream>(stream);
   }
 };
 
-struct MockFactory final : UpstreamClientFactory {
+struct MockFactory final : UpstreamFactory {
   std::shared_ptr<MockUpstreamClient> client = std::make_shared<MockUpstreamClient>();
   int calls{};
   std::expected<UpstreamClient::ptr, std::error_code> create(
-      const std::string&, const UpstreamPoolConfig&) override {
+      const std::string&, const PoolOptions&) override {
     ++calls;
     return client;
   }
@@ -217,13 +218,13 @@ TEST(MiddlewareTest, AuthShortCircuitsAndBucketRefills) {
   chain.add(AuthMiddleware("secret"));
   chain.add(std::ref(bucket));
   std::string order;
-  chain.add([&](const HttpRequestData&, ResponseSink&, const Next& next) {
+  chain.add([&](const Request&, ResponseWriter&, const Next& next) {
     order += "before ";
     next();
     order += " after";
   });
-  HttpRequestData request;
-  MockResponseSink sink;
+  Request request;
+  MockResponseWriter sink;
   auto run = [&] { chain.run(request, sink, [&] { order += "handler"; }); };
   run();
   EXPECT_EQ(sink.status, 401);
@@ -246,11 +247,11 @@ class ProxyTest : public ::testing::Test {
   BackendRegistry registry{factory, {}, 1min};
   KvPrefixRouter router;
   GatewayProxy proxy{registry, router, {11, 22, 33}};
-  HttpRequestData request{"POST", "/v1/completions", "trace=yes",
+  Request request{"POST", "/v1/completions", "trace=yes",
       {{"Host", "gateway"}, {"Connection", "x-hide, keep-alive"}, {"X-Hide", "secret"},
        {"Content-Type", "application/json"}}, R"({"model":"m","prompt":"hi","stream":true})"};
   BackendNode::ptr node = registry.registerNode({"a", "http://a", {"m"}}).value();
-  MockResponseSink sink;
+  MockResponseWriter sink;
 };
 
 TEST_F(ProxyTest, ForwardsEachChunkBeforeReadingAnother) {
@@ -341,8 +342,8 @@ TEST(ControlPlaneTest, AuthenticatedRegistrationLifecycleAndPublicHealth) {
   BackendRegistry registry(factory, {}, 1min);
   KvPrefixRouter router;
   ControlPlane control(registry, router, config);
-  MockResponseSink sink;
-  HttpRequestData request{"GET", "/healthz", {}, {}, {}};
+  MockResponseWriter sink;
+  Request request{"GET", "/healthz", {}, {}, {}};
   control.handle(request, sink);
   EXPECT_EQ(sink.status, 200);
   request = {"POST", "/fleet/register", {}, {},
@@ -389,7 +390,7 @@ TEST_F(ProxyTest, ConversationSurvivesDisconnectAndOverridesLoadSlack) {
   EXPECT_EQ(owner_client->received.headers.at("X-Conversation-Id"), "team a/1");
   EXPECT_TRUE(factory.client->received.method.empty());
 
-  HttpRequestData replay{"GET", "/v1/stream", "from=3&conv_id=team+a%2F1", {}, {}};
+  Request replay{"GET", "/v1/stream", "from=3&conv_id=team+a%2F1", {}, {}};
   owner_client->stream.reads = 0;
   sink.chunks.clear();
   proxy.handle(replay, sink);
@@ -417,7 +418,7 @@ TEST_F(ProxyTest, ConversationMovesWhenTheOwnerCannotServeTheModel) {
   EXPECT_EQ(owners.resolve("id"), other);
   EXPECT_EQ(factory.client->received.headers.at("X-Conversation-Id"), "id");
 
-  HttpRequestData replay{"DELETE", "/v1/stream", "conv_id=id%Q0", {}, {}};
+  Request replay{"DELETE", "/v1/stream", "conv_id=id%Q0", {}, {}};
   proxy.handle(replay, sink);
   EXPECT_EQ(sink.status, 400);
   EXPECT_EQ(owners.resolve("id"), other);
@@ -436,7 +437,7 @@ TEST_F(ProxyTest, HeartbeatReconcilesOwnershipAndMetricsRequireControlToken) {
   GatewayConfig config;
   config.registry.auth_token = "admin";
   ControlPlane control(registry, router, config);
-  HttpRequestData heartbeat{"POST", "/internal/backends/a/heartbeat", {},
+  Request heartbeat{"POST", "/internal/backends/a/heartbeat", {},
                             {{"Authorization", "Bearer admin"}}, R"({"active_conv_ids":["new"]})"};
   auto& owners = registry.conversations();
   owners.bind("stale", node);
@@ -454,7 +455,7 @@ TEST_F(ProxyTest, HeartbeatReconcilesOwnershipAndMetricsRequireControlToken) {
   EXPECT_EQ(sink.status, 400);
   EXPECT_EQ(owners.size(), 2u);
 
-  HttpRequestData metrics{"GET", "/internal/metrics", {}, {}, {}};
+  Request metrics{"GET", "/internal/metrics", {}, {}, {}};
   control.handle(metrics, sink);
   EXPECT_EQ(sink.status, 401);
   metrics.headers = heartbeat.headers;
@@ -488,8 +489,8 @@ TEST_F(ProxyTest, HeartbeatReconcilesOwnershipAndMetricsRequireControlToken) {
 TEST(AuthServiceTest, RegistersAuthenticatesAndRotatesBearerToken) {
   MemoryUserStore store;
   AuthService auth(store, "");
-  HttpRequestData request{"POST", "/v1/auth/register", {}, {}, R"({"username":"alice","password":"abc"})"};
-  MockResponseSink sink;
+  Request request{"POST", "/v1/auth/register", {}, {}, R"({"username":"alice","password":"abc"})"};
+  MockResponseWriter sink;
   auth.handle(request, sink);
   ASSERT_EQ(sink.status, 201);
   auto user = store.findByUsername("alice").value().value();
@@ -541,14 +542,14 @@ TEST(AuthServiceTest, AuthenticatesSkApiKeyViaUserStore) {
 
   ClientAuthMiddleware auth(store);
   bool passed = false;
-  HttpRequestData req{"GET", "/v1/models", "", {{"Authorization", "Bearer " + raw_key}}, ""};
-  MockResponseSink sink;
+  Request req{"GET", "/v1/models", "", {{"Authorization", "Bearer " + raw_key}}, ""};
+  MockResponseWriter sink;
   auth(req, sink, [&] { passed = true; });
   EXPECT_TRUE(passed);
 
   bool rejected = true;
-  HttpRequestData bad{"GET", "/v1/models", "", {{"Authorization", "Bearer sk-invalid"}}, ""};
-  MockResponseSink bad_sink;
+  Request bad{"GET", "/v1/models", "", {{"Authorization", "Bearer sk-invalid"}}, ""};
+  MockResponseWriter bad_sink;
   auth(bad, bad_sink, [&] { rejected = false; });
   EXPECT_TRUE(rejected);
   EXPECT_EQ(bad_sink.status, 401);
@@ -564,15 +565,15 @@ TEST_F(ProxyTest, AutoGeneratesUniqueConversationIdEnforcesClientIsolationAndSup
   EXPECT_EQ(registry.conversations().resolve(conv_id, "user-1"), node);
 
   // Another client cannot replay or cancel user-1's conversation
-  HttpRequestData replay_other{"GET", "/v1/stream", "conv_id=" + conv_id + "&from=0", {}, {}, "user-2"};
-  MockResponseSink sink_other;
+  Request replay_other{"GET", "/v1/stream", "conv_id=" + conv_id + "&from=0", {}, {}, "user-2"};
+  MockResponseWriter sink_other;
   proxy.handle(replay_other, sink_other);
   EXPECT_EQ(sink_other.status, 403);
 
   // Node actively pushes eviction via POST /internal/backends/a/evict
   GatewayConfig cfg;
   ControlPlane control(registry, router, cfg);
-  MockResponseSink evict_sink;
+  MockResponseWriter evict_sink;
   const std::string evict_body =
       std::string(R"({"conv_ids":[")") + conv_id + R"("]})";
   control.handle({"POST", "/internal/backends/a/evict", "", {}, evict_body, {}},

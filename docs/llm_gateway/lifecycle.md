@@ -32,7 +32,7 @@ flowchart LR
 ```
 
 ### 联动 1：客户端身份（①）→ 会话隔离与防撞车（③）
-1. `ClientAuthMiddleware::authenticate()` 校验 `Bearer sk-...` 或登录 Token 后，将唯一身份写入 `HttpRequestData::client_id`（如 `user-5`；免鉴权模式为 `anonymous`）。
+1. `ClientAuthMiddleware::authenticate()` 校验 `Bearer sk-...` 或登录 Token 后，将唯一身份写入 `Request::client_id`（如 `user-5`；免鉴权模式为 `anonymous`）。
 2. 当客户端首次发起 `POST /v1/chat/completions` 且未带 `X-Conversation-Id` 时，`GatewayProxy` 调用 `ConversationRegistry::generateId(client_id)` 生成全局唯一 ID（格式 `conv-<client>-<seq>-<16位随机hex>`），注入上游请求头并通过 `forwardRequest(..., extra_response_headers)` **在下游响应头中回传 `X-Conversation-Id`**。
 3. `ConversationRegistry` 维护 `conv_id -> {client_id, weak_ptr<BackendNode>}`：任何其他 `client_id` 尝试复用、补拉（`GET /v1/stream`）或取消（`DELETE /v1/stream`）该 `conv_id` 时，网关直接拦截返回 **`403 Forbidden`**，彻底杜绝跨用户撞车与越权。
 

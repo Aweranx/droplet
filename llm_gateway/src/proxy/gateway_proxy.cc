@@ -50,7 +50,7 @@ std::optional<std::string> conversationId(std::string_view query) {
 }
 }  // namespace
 
-void GatewayProxy::handle(HttpRequestData request, ResponseSink& sink) const {
+void GatewayProxy::handle(Request request, ResponseWriter& sink) const {
   if (request.path == "/v1/models" && request.method == "GET")
     return handleModels(sink);
   if (request.path == "/v1/stream")
@@ -103,8 +103,8 @@ void GatewayProxy::handle(HttpRequestData request, ResponseSink& sink) const {
       result.complete && result.status >= 200 && result.status < 300);
 }
 
-void GatewayProxy::handleStream(HttpRequestData request,
-                                ResponseSink& sink) const {
+void GatewayProxy::handleStream(Request request,
+                                ResponseWriter& sink) const {
   if (request.method != "GET" && request.method != "DELETE") {
     sink.sendJson(405, R"({"error":"GET or DELETE required"})");
     return;
@@ -131,7 +131,7 @@ void GatewayProxy::handleStream(HttpRequestData request,
     registry_.conversations().removeIfOwned(*id, node);
 }
 
-void GatewayProxy::handleModels(ResponseSink& sink) const {
+void GatewayProxy::handleModels(ResponseWriter& sink) const {
   std::set<std::string> models;
   for (const auto& node : registry_.getHealthyNodes())
     models.insert(node->registration.models.begin(),

@@ -27,7 +27,7 @@ void stripHopHeaders(HeaderMap& headers) {
     headers.erase(name);
 }
 
-bool forward(UpstreamStream& up, ResponseSink& sink,
+bool forward(UpstreamResponse& up, ResponseWriter& sink,
              const HeaderMap& extra_response_headers) {
   auto headers = up.headers();
   stripHopHeaders(headers);
@@ -52,15 +52,15 @@ bool forward(UpstreamStream& up, ResponseSink& sink,
 }  // namespace
 
 ForwardResult forwardRequest(const BackendNode::ptr& node,
-                             HttpRequestData request,
-                             const StreamTimeouts& timeouts,
-                             ResponseSink& sink,
+                             Request request,
+                             const TimeoutOptions& timeouts,
+                             ResponseWriter& sink,
                              const HeaderMap& extra_response_headers) {
   ScopedInflight inflight(*node);
   stripHopHeaders(request.headers);
   // 原 Host 属于网关入口，上游 Host 由传输适配层按节点地址生成。
   request.headers.erase("Host");
-  auto result = node->client->sendStream({request, timeouts});
+  auto result = node->client->send(request, timeouts);
   if (!result) {
     sink.sendJson(result.error() == std::errc::timed_out ? 504 : 502,
                   R"({"error":"upstream request failed"})");
